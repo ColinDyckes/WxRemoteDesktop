@@ -1,0 +1,8 @@
+build*/
+*.apk
+*.aab
+*.exe
+*.h264
+*.pdb
+*.user
+.DS_Store

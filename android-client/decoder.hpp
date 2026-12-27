@@ -1,0 +1,132 @@
+#pragma once
+#include "../common/protocol.hpp"
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaFormat.h>
+#include <android/native_window.h>
+#include <atomic>
+#include <condition_variable>
+#include <chrono>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <cstring>
+#include <string>
+#include <QString>
+
+class Decoder {
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<wxrd::Bytes> queue_;
+    std::thread thread_;
+    bool stop_=false;
+    size_t queuedBytes_=0;
+    ANativeWindow* window_=nullptr;
+    int width_=0,height_=0,fps_=0;
+    void fail(const char* why) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        error=why;stop_=true;wake_.notify_all();
+    }
+    void run() {
+        AMediaCodec* codec=nullptr;
+        bool configured=false, started=false;
+        int64_t pts=0;
+        std::string failure;
+        wxrd::Bytes current;
+        while(true){
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if(stop_)break;
+                if(current.empty()&&queue_.empty())wake_.wait_for(lock,std::chrono::milliseconds(4));
+                if(stop_)break;
+                if(current.empty()&&!queue_.empty()){
+                    current=std::move(queue_.front());queue_.pop_front();queuedBytes_-=current.size();
+                }
+            }
+            if(!configured&&!current.empty()){
+                auto ns=wxrd::nals(current);
+                wxrd::Bytes sps,pps;bool idr=false;
+                for(const auto& n:ns){
+                    if(n.type==7)sps.assign(current.begin()+n.start,current.begin()+n.end);
+                    if(n.type==8)pps.assign(current.begin()+n.start,current.begin()+n.end);
+                    if(n.type==5)idr=true;
+                }
+                if(sps.empty()||pps.empty()||!idr){failure="First picture lacks SPS/PPS/IDR";break;}
+                codec=AMediaCodec_createDecoderByType("video/avc");
+                if(!codec){failure="No H.264 decoder";break;}
+                auto* fmt=AMediaFormat_new();
+                if(!fmt){failure="Cannot create media format";break;}
+                AMediaFormat_setString(fmt,AMEDIAFORMAT_KEY_MIME,"video/avc");
+                AMediaFormat_setInt32(fmt,AMEDIAFORMAT_KEY_WIDTH,width_);
+                AMediaFormat_setInt32(fmt,AMEDIAFORMAT_KEY_HEIGHT,height_);
+                AMediaFormat_setInt32(fmt,AMEDIAFORMAT_KEY_FRAME_RATE,fps_);
+                AMediaFormat_setInt32(fmt,AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,int32_t(wxrd::maxFrame));
+                AMediaFormat_setInt32(fmt,"low-latency",1);
+                AMediaFormat_setBuffer(fmt,"csd-0",sps.data(),sps.size());
+                AMediaFormat_setBuffer(fmt,"csd-1",pps.data(),pps.size());
+                auto status=AMediaCodec_configure(codec,fmt,window_,nullptr,0);
+                AMediaFormat_delete(fmt);
+                if(status!=AMEDIA_OK){failure="MediaCodec configure failed";break;}
+                if(AMediaCodec_start(codec)!=AMEDIA_OK){failure="MediaCodec start failed";break;}
+                started=configured=true;
+            }
+            if(!configured)continue;
+            if(!current.empty()){
+                auto id=AMediaCodec_dequeueInputBuffer(codec,0);
+                if(id>=0){
+                    size_t cap=0;auto* buf=AMediaCodec_getInputBuffer(codec,size_t(id),&cap);
+                    if(!buf||cap<current.size()){failure="Decoder input buffer too small";break;}
+                    std::memcpy(buf,current.data(),current.size());
+                    if(AMediaCodec_queueInputBuffer(codec,size_t(id),0,current.size(),pts,0)!=AMEDIA_OK){failure="Decoder input failed";break;}
+                    pts+=1000000/fps_;current.clear();
+                }else if(id!=AMEDIACODEC_INFO_TRY_AGAIN_LATER){failure="Decoder dequeue input failed";break;}
+            }
+            AMediaCodecBufferInfo info{};
+            for(;;){
+                auto id=AMediaCodec_dequeueOutputBuffer(codec,&info,0);
+                if(id>=0){
+                    if(AMediaCodec_releaseOutputBuffer(codec,size_t(id),true)!=AMEDIA_OK){failure="Decoder surface release failed";break;}
+                    rendered.fetch_add(1,std::memory_order_release);
+                }else if(id==AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED){
+                    auto* f=AMediaCodec_getOutputFormat(codec);
+                    if(f){
+                        int32_t w=0,h=0;
+                        if(AMediaFormat_getInt32(f,AMEDIAFORMAT_KEY_WIDTH,&w)&&AMediaFormat_getInt32(f,AMEDIAFORMAT_KEY_HEIGHT,&h)){
+                            // Some codecs report aligned dimensions; dimensions from host are display dimensions.
+                            decodedW=w;decodedH=h;
+                        }
+                        AMediaFormat_delete(f);
+                    }
+                }else if(id==AMEDIACODEC_INFO_TRY_AGAIN_LATER)break;
+                else if(id==AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)continue;
+                else{failure="Decoder output failed";break;}
+            }
+            if(!failure.empty())break;
+            if(!current.empty())std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if(codec){if(started)AMediaCodec_stop(codec);AMediaCodec_delete(codec);}
+        if(!failure.empty())fail(failure.c_str());
+    }
+    std::string error;
+public:
+    std::atomic<uint64_t> rendered{0};
+    std::atomic<int> decodedW{0},decodedH{0};
+    ~Decoder(){stop();}
+    bool start(ANativeWindow* surface,int w,int h,int fps) {
+        stop();if(!surface)return false;
+        window_=surface;ANativeWindow_acquire(window_);width_=w;height_=h;fps_=fps;rendered=0;decodedW=0;decodedH=0;
+        {std::lock_guard<std::mutex> lock(mutex_);stop_=false;error.clear();queue_.clear();queuedBytes_=0;}
+        thread_=std::thread(&Decoder::run,this);return true;
+    }
+    void stop(){
+        {std::lock_guard<std::mutex> lock(mutex_);stop_=true;wake_.notify_all();}
+        if(thread_.joinable())thread_.join();
+        if(window_){ANativeWindow_release(window_);window_=nullptr;}
+        std::lock_guard<std::mutex> lock(mutex_);queue_.clear();queuedBytes_=0;
+    }
+    bool push(wxrd::Bytes data) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(stop_||queue_.size()>=12||queuedBytes_+data.size()>32u*1024u*1024u)return false;
+        queuedBytes_+=data.size();queue_.push_back(std::move(data));wake_.notify_one();return true;
+    }
+    QString errorText(){std::lock_guard<std::mutex> lock(mutex_);return QString::fromStdString(error);}
+};
