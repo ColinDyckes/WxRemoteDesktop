@@ -68,15 +68,8 @@ public:
     }
 
 protected:
-#ifdef Q_OS_ANDROID
-    bool event(QEvent *event) override
-    {
-        // Wx File Explorer expands the dirty region before Qt submits a frame.
-        if (event->type() == QEvent::UpdateRequest && isVisible())
-            update();
-        return QWidget::event(event);
-    }
-#endif
+    // Do not requeue each UpdateRequest: a video widget schedules its own
+    // frames and normal QWidget changes already request a repaint.
 
     bool eventFilter(QObject *target, QEvent *event) override
     {

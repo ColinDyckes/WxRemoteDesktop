@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(WxRemoteDesktop VERSION 0.1.1 LANGUAGES CXX)
+project(WxRemoteDesktop VERSION 0.1.2 LANGUAGES CXX)
 if(NOT ANDROID)
     message(FATAL_ERROR "Android client needs an Android Qt kit and NDK")
 endif()
@@ -13,5 +13,5 @@ set_target_properties(WxRemoteDesktop PROPERTIES
     QT_ANDROID_PACKAGE_NAME "com.colindyckes.wxremotedesktop"
     QT_ANDROID_MIN_SDK_VERSION 30
     QT_ANDROID_TARGET_SDK_VERSION 35
-    QT_ANDROID_VERSION_CODE 2
+    QT_ANDROID_VERSION_CODE 3
     QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}")

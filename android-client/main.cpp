@@ -104,7 +104,7 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
     }
     void localDrag(QPointF p){pan_+=p-last_;last_=p;constrain();update();}
     void cleanup(){
-        decoder.stop();active_=false;
+        redraw_.stop();decoder.stop();active_=false;
         if(native_){ANativeWindow_release(native_);native_=nullptr;}
         if(surface_.isValid())surface_.callMethod<void>("release");
         if(surfaceTexture_.isValid())surfaceTexture_.callMethod<void>("release");
@@ -120,16 +120,18 @@ public:
         setMouseTracking(true);setFocusPolicy(Qt::StrongFocus);setAttribute(Qt::WA_AcceptTouchEvents);
         setAttribute(Qt::WA_InputMethodEnabled);setInputMethodHints(Qt::ImhNoPredictiveText|Qt::ImhSensitiveData);
         identity();redraw_.setTimerType(Qt::PreciseTimer);redraw_.setInterval(8);
-        connect(&redraw_,&QTimer::timeout,this,[this]{update();});redraw_.start();
+        connect(&redraw_,&QTimer::timeout,this,[this]{if(active_)update();});
     }
     ~VideoView() override {if(context())makeCurrent();cleanup();if(context())doneCurrent();}
     bool begin(int w,int h,int fps){
         if(!native_||!shader_||!shader_->isLinked())return false;
         srcW_=w;srcH_=h;shown_=0;haveFrame_=false;resetView();
         surfaceTexture_.callMethod<void>("setDefaultBufferSize","(II)V",w,h);
-        active_=decoder.start(native_,w,h,fps);return active_;
+        active_=decoder.start(native_,w,h,fps);
+        if(active_)redraw_.start();
+        return active_;
     }
-    void end(){release();active_=false;decoder.stop();haveFrame_=false;update();}
+    void end(){release();active_=false;redraw_.stop();decoder.stop();haveFrame_=false;update();}
     void release(){emitPacket(Release);touchDown_=mousePan_=tabletPan_=false;tabletButton_=0;pinchDistance_=0;}
     void panMode(bool b){release();panMode_=b;setFocus();}
     void zoomStep(bool in){zoomAt(in?1.25:0.8,QPointF(width()/2.0,height()/2.0));setFocus();}
@@ -336,7 +338,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         });
     }
 public:
-    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.1",10000,Body::OwnScrollBars){
+    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.2",10000,Body::OwnScrollBars){
         content->setContentsMargins(0,0,0,0);content->setSpacing(0);
         view_=new VideoView;content->addWidget(view_,1);status_=new QLabel("Start the Windows host, then Connect.");
         status_->setMargin(5);content->addWidget(status_);
