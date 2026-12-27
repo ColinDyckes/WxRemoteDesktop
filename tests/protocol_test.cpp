@@ -1,4 +1,6 @@
 #include "../common/protocol.hpp"
+#include "../common/diagnostics.hpp"
+#include <cmath>
 #include <cassert>
 #include "../host/config.hpp"
 #include <iostream>
@@ -38,5 +40,23 @@ int main() {
     assert(v.point(1920,1140)[1]==65535);
     auto z=Viewport::fit(1920,1080,3840,2160,2,120,0);
     assert(z.point(1080,540)[0]==32768);
+    // Both finger movement and scale act on the old midpoint; preserve source anchor.
+    auto gesture=Viewport::gesture(1920,1080,3840,2160,2,0,0,900,500,980,550,1.25);
+    auto before=Viewport::fit(1920,1080,3840,2160,2);
+    auto after=Viewport::fit(1920,1080,3840,2160,gesture[0],gesture[1],gesture[2]);
+    assert(before.point(900,500)==after.point(980,550));
+    auto fitAgain=Viewport::gesture(1920,1080,3840,2160,2,20,40,900,500,980,550,0.1);
+    assert(fitAgain[0]==1&&fitAgain[1]==0&&fitAgain[2]==0);
+    assert(std::string(clientStall(3000,3000,3000,3000,3000,3000,3000))=="no video bytes");
+    assert(std::string(clientStall(3000,5,3000,3000,3000,3000,3000))=="incomplete access unit");
+    assert(std::string(clientStall(3000,5,5,3000,3000,3000,3000))=="decoder input stalled");
+    assert(std::string(clientStall(3000,5,5,5,3000,3000,3000))=="decoder output stalled");
+    assert(std::string(clientStall(3000,5,5,5,5,3000,3000))=="SurfaceTexture stalled");
+    assert(std::string(clientStall(3000,5,5,5,5,5,3000))=="presentation stalled");
+    assert(std::string(clientStall(3000,5,5,5,5,5,5))=="flowing");
+    uint64_t vnum=0;assert(progressNumber("dup_frames= 42","dup_frames",vnum)&&vnum==42);
+    assert(!progressNumber("dup_frames=N/A","dup_frames",vnum));
+    assert(!progressNumber("dup_frames=-1","dup_frames",vnum));
+    Stage stage;assert(stage.age(monotonicMs())==-1);stage.mark();assert(stage.count==1&&stage.age(monotonicMs())>=0);
     std::cout<<"Protocol, input validation, AUD fragmentation and viewport tests passed\n";
 }

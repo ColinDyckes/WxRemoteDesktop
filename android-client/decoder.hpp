@@ -1,5 +1,6 @@
 #pragma once
 #include "../common/protocol.hpp"
+#include "../common/diagnostics.hpp"
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <android/native_window.h>
@@ -53,7 +54,12 @@ class Decoder {
                 }
                 if((hevc_&&vps.empty())||sps.empty()||pps.empty()||!idr){failure="First picture lacks SPS/PPS/IDR";break;}
                 codec=AMediaCodec_createDecoderByType(hevc_?"video/hevc":"video/avc");
-                if(!codec){failure="No H.264 decoder";break;}
+                if(!codec){failure="No matching decoder";break;}
+                char* name=nullptr;
+                if(AMediaCodec_getName(codec,&name)==AMEDIA_OK&&name){
+                    {std::lock_guard<std::mutex> lock(mutex_);codecName_=name;}
+                    AMediaCodec_releaseName(codec,name);
+                }
                 auto* fmt=AMediaFormat_new();
                 if(!fmt){failure="Cannot create media format";break;}
                 AMediaFormat_setString(fmt,AMEDIAFORMAT_KEY_MIME,hevc_?"video/hevc":"video/avc");
@@ -78,15 +84,15 @@ class Decoder {
                     if(!buf||cap<current.size()){failure="Decoder input buffer too small";break;}
                     std::memcpy(buf,current.data(),current.size());
                     if(AMediaCodec_queueInputBuffer(codec,size_t(id),0,current.size(),pts,0)!=AMEDIA_OK){failure="Decoder input failed";break;}
-                    pts+=1000000/fps_;current.clear();
-                }else if(id!=AMEDIACODEC_INFO_TRY_AGAIN_LATER){failure="Decoder dequeue input failed";break;}
+                    submitted.mark();pts+=1000000/fps_;current.clear();
+                }else if(id!=AMEDIACODEC_INFO_TRY_AGAIN_LATER){failure="Decoder dequeue input failed";break;}else ++inputWaits;
             }
             AMediaCodecBufferInfo info{};
             for(;;){
                 auto id=AMediaCodec_dequeueOutputBuffer(codec,&info,0);
                 if(id>=0){
                     if(AMediaCodec_releaseOutputBuffer(codec,size_t(id),true)!=AMEDIA_OK){failure="Decoder surface release failed";break;}
-                    rendered.fetch_add(1,std::memory_order_release);
+                    output.mark();rendered.fetch_add(1,std::memory_order_release);
                 }else if(id==AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED){
                     auto* f=AMediaCodec_getOutputFormat(codec);
                     if(f){
@@ -107,15 +113,17 @@ class Decoder {
         if(codec){if(started)AMediaCodec_stop(codec);AMediaCodec_delete(codec);}
         if(!failure.empty())fail(failure.c_str());
     }
-    std::string error;
+    std::string error,codecName_;
 public:
     std::atomic<uint64_t> rendered{0};
+    wxrd::Stage submitted,output;
+    std::atomic<uint64_t> queueRejects{0},inputWaits{0};
     std::atomic<int> decodedW{0},decodedH{0};
     ~Decoder(){stop();}
     bool start(ANativeWindow* surface,int w,int h,int fps,bool hevc=false) {
         stop();if(!surface)return false;
-        window_=surface;ANativeWindow_acquire(window_);width_=w;height_=h;fps_=fps;hevc_=hevc;rendered=0;decodedW=0;decodedH=0;
-        {std::lock_guard<std::mutex> lock(mutex_);stop_=false;error.clear();queue_.clear();queuedBytes_=0;}
+        window_=surface;ANativeWindow_acquire(window_);width_=w;height_=h;fps_=fps;hevc_=hevc;rendered=0;decodedW=0;decodedH=0;submitted.reset();output.reset();queueRejects=0;inputWaits=0;
+        {std::lock_guard<std::mutex> lock(mutex_);stop_=false;error.clear();codecName_.clear();queue_.clear();queuedBytes_=0;}
         thread_=std::thread(&Decoder::run,this);return true;
     }
     void stop(){
@@ -126,8 +134,10 @@ public:
     }
     bool push(wxrd::Bytes data) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if(stop_||queue_.size()>=12||queuedBytes_+data.size()>32u*1024u*1024u)return false;
+        if(stop_||queue_.size()>=12||queuedBytes_+data.size()>32u*1024u*1024u){++queueRejects;return false;}
         queuedBytes_+=data.size();queue_.push_back(std::move(data));wake_.notify_one();return true;
     }
+        QString codecName(){std::lock_guard<std::mutex> lock(mutex_);return QString::fromStdString(codecName_);}
+    std::pair<size_t,size_t> queueDepth(){std::lock_guard<std::mutex> lock(mutex_);return {queue_.size(),queuedBytes_};}
     QString errorText(){std::lock_guard<std::mutex> lock(mutex_);return QString::fromStdString(error);}
 };

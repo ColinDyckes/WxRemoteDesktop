@@ -93,6 +93,17 @@ struct Viewport {
         auto s=std::min(vw/sw,vh/sh)*zoom;
         return {(vw-sw*s)/2+panX,(vh-sh*s)/2+panY,sw*s,sh*s};
     }
+    // Transform between consecutive gesture midpoints, then clamp pan to the image.
+    static std::array<double,3> gesture(double vw,double vh,double sw,double sh,
+        double zoom,double panX,double panY,double oldX,double oldY,double newX,double newY,double scale){
+        auto old=fit(vw,vh,sw,sh,zoom,panX,panY);
+        double u=(oldX-old.x)/old.w,v=(oldY-old.y)/old.h;
+        double nextZoom=std::clamp(zoom*scale,1.0,8.0);
+        auto next=fit(vw,vh,sw,sh,nextZoom);
+        double mx=std::max(0.0,(next.w-vw)/2),my=std::max(0.0,(next.h-vh)/2);
+        return {nextZoom,std::clamp(newX-next.x-u*next.w,-mx,mx),
+                         std::clamp(newY-next.y-v*next.h,-my,my)};
+    }
     bool contains(double px,double py) const {return px>=x&&py>=y&&px<x+w&&py<y+h;}
     std::array<uint32_t,2> point(double px,double py) const {
         auto c=[](double v){return uint32_t(std::clamp(v,0.0,1.0)*65535.0+0.5);};

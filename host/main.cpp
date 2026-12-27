@@ -1,4 +1,4 @@
-// Wx Remote Desktop 0.1.1 -- interactive Windows host, trusted LAN or VPN only.
+// Wx Remote Desktop 0.1.2 -- interactive Windows host, trusted LAN or VPN only.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
@@ -6,6 +6,8 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include "../common/protocol.hpp"
+#include "../common/diagnostics.hpp"
+#include <mutex>
 #include <atomic>
 #include <thread>
 #include <iostream>
@@ -113,13 +115,55 @@ struct RemoteInput {
         }
     }
 };
+struct HostLog {
+    std::mutex lock;std::ofstream file;
+    explicit HostLog(const std::filesystem::path& path):file(path,std::ios::binary|std::ios::app){}
+    void write(const std::string& line){
+        std::lock_guard<std::mutex> guard(lock);
+        SYSTEMTIME t{};GetSystemTime(&t);std::ostringstream out;
+        out<<std::setfill('0')<<std::setw(4)<<t.wYear<<"-"<<std::setw(2)<<t.wMonth<<"-"<<std::setw(2)<<t.wDay
+           <<"T"<<std::setw(2)<<t.wHour<<":"<<std::setw(2)<<t.wMinute<<":"<<std::setw(2)<<t.wSecond<<"."<<std::setw(3)<<t.wMilliseconds<<"Z "<<line;
+        std::cout<<out.str()<<std::endl;
+        if(file&&file.tellp()<std::streampos(16*1024*1024)){file<<out.str()<<'\n';file.flush();}
+    }
+};
+struct EncoderProgress {
+    std::atomic<uint64_t> frames{0},duplicates{0},drops{0};
+    Stage reports;
+    bool line(const std::string& text){uint64_t value=0;
+        if(progressNumber(text,"frame",value)){frames=value;return true;}
+        if(progressNumber(text,"dup_frames",value)){duplicates=value;return true;}
+        if(progressNumber(text,"drop_frames",value)){drops=value;return true;}
+        if(text.compare(0,9,"progress=")==0){reports.mark();return true;}
+        // Ignore other machine-readable progress keys, log actual FFmpeg warnings/errors.
+        static const char* keys[]={"fps","stream_0_0_q","bitrate","total_size","out_time_us","out_time_ms","out_time","speed"};
+        for(auto key:keys)if(text.find(std::string(key)+"=")==0)return true;
+        return false;
+    }
+};
 struct Encoder {
-    Handle process, readPipe, job;
-    bool start(const std::wstring& ffmpeg,const std::wstring& encoder,int fps,int mbps,int gop,int output){
+    Handle process, readPipe, job, errorPipe;
+    std::thread stderrThread;
+    EncoderProgress progress;
+    HostLog* log=nullptr;
+    ~Encoder(){stop();if(job.h)TerminateJobObject(job.h,0);if(process.h)WaitForSingleObject(process.h,2000);if(stderrThread.joinable())stderrThread.join();}
+    void drainErrors(){
+        std::array<char,2048> buffer{};DWORD n=0;std::string line;
+        while(ReadFile(errorPipe.h,buffer.data(),DWORD(buffer.size()),&n,nullptr)&&n){
+            for(DWORD i=0;i<n;++i){char c=buffer[i];if(c=='\n'||c=='\r'){
+                    if(!line.empty()&&!progress.line(line)&&log)log->write("FFmpeg: "+line);line.clear();
+                }else if(line.size()<4096)line+=c;}
+        }
+        if(!line.empty()&&!progress.line(line)&&log)log->write("FFmpeg: "+line);
+    }
+
+    bool start(const std::wstring& ffmpeg,const std::wstring& encoder,int fps,int mbps,int gop,int output,HostLog& logger){
+        log=&logger;
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
-        Handle writePipe;
+        Handle writePipe, errorWrite;
         if(!CreatePipe(&readPipe.h,&writePipe.h,&sa,0)) return false;
         if(!SetHandleInformation(readPipe.h,HANDLE_FLAG_INHERIT,0))return false;
+        if(!CreatePipe(&errorPipe.h,&errorWrite.h,&sa,0)||!SetHandleInformation(errorPipe.h,HANDLE_FLAG_INHERIT,0))return false;
         // All commands are local arguments, never client-controlled. No shell.
         std::wstring filter=L"ddagrab=output_idx="+std::to_wstring(output)+L":framerate="+std::to_wstring(fps)+L":draw_mouse=1";
         std::wstring options;
@@ -130,11 +174,11 @@ struct Encoder {
         else if(encoder==L"libx264"){filter+=L",hwdownload,format=bgra,format=yuv420p";options=L" -preset ultrafast -tune zerolatency";}
         else return false;
         auto rate=std::to_wstring(mbps)+L"M";
-        std::wstring command=L"\""+ffmpeg+L"\" -hide_banner -loglevel warning -nostdin -filter_complex "+filter+
+        std::wstring command=L"\""+ffmpeg+L"\" -hide_banner -loglevel warning -nostdin -nostats -stats_period 1 -progress pipe:2 -filter_complex "+filter+
             L" -an -c:v "+encoder+options+L" -b:v "+rate+L" -maxrate "+rate+L" -bufsize "+std::to_wstring(mbps*1000/fps*2)+L"k -g "+std::to_wstring(gop)+
             L" -bf 0 -bsf:v "+std::wstring(hevc?L"hevc_metadata":L"h264_metadata")+L"=aud=insert -flush_packets 1 -f "+(hevc?L"hevc":L"h264")+L" pipe:1";
         STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;
-        si.hStdOutput=writePipe.h;si.hStdError=GetStdHandle(STD_ERROR_HANDLE);si.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput=writePipe.h;si.hStdError=errorWrite.h;si.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
         PROCESS_INFORMATION pi{};
         job.h=CreateJobObjectW(nullptr,nullptr);
         if(!job.h)return false;
@@ -144,6 +188,8 @@ struct Encoder {
         process.h=pi.hProcess;Handle thread;thread.h=pi.hThread;
         if(!AssignProcessToJobObject(job.h,process.h)){TerminateProcess(process.h,1);return false;}
         ResumeThread(thread.h);
+        CloseHandle(errorWrite.h);errorWrite.h=nullptr;
+        stderrThread=std::thread(&Encoder::drainErrors,this);
         return true;
     }
     bool ready(){ // actual capture/encode output, not just advertised encoder support
@@ -219,6 +265,12 @@ int wmain(int argc,wchar_t** argv) {
         if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Cannot replace config");
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";MessageBoxA(nullptr,e.what(),"Wx Remote Desktop",MB_OK|MB_ICONERROR);return 2;}
     auto encoder=v[L"encoder"];std::wstring lastEncoder;
+    SYSTEMTIME stamp{};GetSystemTime(&stamp);std::wostringstream logName;
+    logName<<L"WxRemoteDesktopHost_"<<std::setfill(L'0')<<std::setw(4)<<stamp.wYear<<std::setw(2)<<stamp.wMonth<<std::setw(2)<<stamp.wDay<<L"_"<<std::setw(2)<<stamp.wHour<<std::setw(2)<<stamp.wMinute<<std::setw(2)<<stamp.wSecond<<L"_"<<std::setw(3)<<stamp.wMilliseconds<<L".log";
+    auto logDir=dir/L"logs";std::error_code logEc;std::filesystem::create_directories(logDir,logEc);
+    HostLog log(logDir/logName.str());std::wcout<<L"Diagnostics: "<<(logDir/logName.str()).wstring()<<std::endl;
+    log.write("Host 0.1.2 started; target fps="+std::to_string(fps)+" Mbps="+std::to_string(mbps)+" port="+std::to_string(listenPort));
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(GetSystemMetrics(SM_CMONITORS)!=1){std::cerr<<"POC requires exactly one active monitor to guarantee correct input alignment.\n";return 2;}
     MONITORINFO info{};info.cbSize=sizeof(info);
@@ -232,8 +284,11 @@ int wmain(int argc,wchar_t** argv) {
     if(InetPtonW(AF_INET,v[L"bindAddress"].c_str(),&addr.sin_addr)!=1||addr.sin_addr.s_addr==INADDR_ANY){std::cerr<<"Explicit local interface IPv4 address required.\n";return 2;}
     BOOL exclusive=TRUE;setsockopt(server.s,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<char*>(&exclusive),sizeof(exclusive));
     if(bind(server.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))||listen(server.s,1)){std::cerr<<"Bind/listen error "<<WSAGetLastError()<<"\n";return 1;}
-    std::cout<<"Wx Remote Desktop 0.1.1 | "<<width<<"x"<<height<<" @ "<<fps<<" Hz | port "<<listenPort
+    std::cout<<"Wx Remote Desktop 0.1.2 | "<<width<<"x"<<height<<" @ "<<fps<<" Hz | port "<<listenPort
         <<"\nPersistent pairing token (enter on Android): "<<token<<"\nTrusted LAN or VPN only; stream and input are NOT encrypted by this protocol.\n"<<std::flush;
+    DEVMODEW mode{};mode.dmSize=sizeof(mode);
+    if(EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&mode))log.write("Desktop "+std::to_string(width)+"x"+std::to_string(height)+" display Hz="+std::to_string(mode.dmDisplayFrequency));
+    uint64_t session=0;
     for(;;){
         Socket client;client.s=accept(server.s,nullptr,nullptr);
         if(client.s==INVALID_SOCKET)break;
@@ -241,10 +296,10 @@ int wmain(int argc,wchar_t** argv) {
         setsockopt(client.s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout));
         setsockopt(client.s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout));
         setsockopt(client.s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&on),sizeof(on));
-        if(!authenticate(client.s,token)){std::cerr<<"Rejected authentication\n";continue;}
+        if(!authenticate(client.s,token)){log.write("Rejected authentication");continue;}
         uint8_t caps[4]{};if(!readAll(client.s,caps,4))continue;auto capabilities=get(caps);
         if(!(capabilities&avcCapability)||(capabilities&~(avcCapability|hevcCapability)))continue;
-        std::cout<<"Authenticated client accepted.\n";
+        log.write("Authenticated client accepted; session "+std::to_string(++session));
         std::vector<std::wstring> choices;
         if(encoder!=L"auto" && (encoder.find(L"hevc_")!=0||(capabilities&hevcCapability)))choices.push_back(encoder);
         if(capabilities&hevcCapability && encoder==L"auto")choices.insert(choices.end(),{L"hevc_qsv",L"hevc_nvenc",L"hevc_amf"});
@@ -254,30 +309,68 @@ int wmain(int argc,wchar_t** argv) {
             if(hit!=choices.end())std::rotate(choices.begin(),hit,hit+1);
         }
         std::unique_ptr<Encoder> selected;std::wstring actual;
-        for(auto& choice:choices){std::wcout<<L"Trying "<<choice<<std::endl;
-            auto candidate=std::make_unique<Encoder>();if(candidate->start(v[L"ffmpegPath"],choice,fps,mbps,fps,output)&&candidate->ready()){actual=choice;selected=std::move(candidate);break;}candidate->stop();}
-        if(!selected){std::cerr<<"No usable encoder\n";continue;}
-        lastEncoder=actual;auto& enc=*selected;bool hevc=actual.find(L"hevc_")==0;std::wcout<<L"Selected "<<actual<<std::endl;
+        for(auto& choice:choices){log.write("Trying "+utf8(choice));
+            auto candidate=std::make_unique<Encoder>();if(candidate->start(v[L"ffmpegPath"],choice,fps,mbps,fps,output,log)&&candidate->ready()){actual=choice;selected=std::move(candidate);break;}candidate->stop();log.write("Encoder probe failed: "+utf8(choice));}
+        if(!selected){log.write("No usable encoder");continue;}
+        lastEncoder=actual;auto& enc=*selected;bool hevc=actual.find(L"hevc_")==0;log.write("Selected "+utf8(actual));
         auto hdr=packet(hevc?hevcMagic:magic,width,height,fps);
         if(!sendAll(client.s,hdr.data(),hdr.size())){enc.stop();continue;}
         timeout=0;setsockopt(client.s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout));
         std::atomic<bool> live{true};
+        Stage pipeBytes,encoded,sent,sentBytes,inputs;
+        std::atomic<int64_t> sendStarted{0},maxSendMs{0};
+        std::atomic<uint64_t> slowSends{0};
+        std::atomic<int> sendError{0};
+        auto startTime=monotonicMs();
+        std::thread monitor([&]{
+            uint64_t lastEncoded=0,lastSent=0,lastBytes=0,lastFfmpeg=0;int64_t lastTime=startTime;
+            while(live){
+                for(int tick=0;tick<10&&live;++tick)Sleep(100);
+                auto now=monotonicMs();auto elapsed=std::max<int64_t>(1,now-lastTime);
+                auto en=encoded.count.load(),tx=sent.count.load(),b=sentBytes.count.load(),ff=enc.progress.frames.load();
+                auto rate=[&](uint64_t v,uint64_t old){return double(v>=old?v-old:v)*1000.0/double(elapsed);};
+                std::ostringstream msg;msg<<std::fixed<<std::setprecision(1)
+                    <<"session="<<session<<" encoder="<<utf8(actual)<<" ffmpeg output fps="<<rate(ff,lastFfmpeg)
+                    <<" parsed AU fps="<<rate(en,lastEncoded)<<" sent fps="<<rate(tx,lastSent)<<" Mbps="<<rate(b,lastBytes)*8/1000000.0
+                    <<" totals ffmpeg/parsed/sent="<<ff<<"/"<<en<<"/"<<tx
+                    <<" dup="<<enc.progress.duplicates.load()<<" drop="<<enc.progress.drops.load()
+                    <<" age ms progress/pipe/AU/send/input="<<enc.progress.reports.age(now)<<"/"<<pipeBytes.age(now)<<"/"<<encoded.age(now)<<"/"<<sent.age(now)<<"/"<<inputs.age(now)
+                    <<" input packets="<<inputs.count.load()<<" slow sends="<<slowSends.load()<<" max send ms="<<maxSendMs.load()
+                    <<" send pending ms="<<(sendStarted.load()?std::max<int64_t>(0,now-sendStarted.load()):0)<<" send error="<<sendError.load();
+                if(now-startTime>=2000){
+                    auto old=[](int64_t age){return age<0||age>=2000;};
+                    if(sendStarted.load()&&now-sendStarted.load()>=2000)msg<<" STALL: TCP send";
+                    else if(old(pipeBytes.age(now)))msg<<" STALL: no encoder pipe output";
+                    else if(old(encoded.age(now)))msg<<" STALL: access-unit parser";
+                    else if(old(sent.age(now)))msg<<" STALL: no complete sends";
+                }
+                log.write(msg.str());lastTime=now;lastEncoded=en;lastSent=tx;lastBytes=b;lastFfmpeg=ff;
+            }
+        });
         std::thread input([&]{
             RemoteInput receiver(rect);Packet msg{};
             while(live&&readAll(client.s,msg.data(),msg.size())&&validInput(msg)){
-                if(!live)break;receiver.handle(msg);
+                if(!live)break;inputs.mark();receiver.handle(msg);
             }
             live=false;shutdown(client.s,SD_BOTH);enc.stop();
         });
         AccessUnits parser(hevc);std::array<uint8_t,65536> bytes{};DWORD n=0;
         while(live&&ReadFile(enc.readPipe.h,bytes.data(),DWORD(bytes.size()),&n,nullptr)&&n){
+            pipeBytes.mark(n);
             if(!parser.feed(bytes.data(),n,[&](const uint8_t* p,size_t len){
                 uint8_t lenBytes[4];put(lenBytes,uint32_t(len));
-                return len && sendAll(client.s,lenBytes,4) && sendAll(client.s,p,len);
+                encoded.mark();auto began=monotonicMs();sendStarted=began;
+                bool ok=len && sendAll(client.s,lenBytes,4) && sendAll(client.s,p,len);
+                if(!ok)sendError=WSAGetLastError();
+                auto duration=monotonicMs()-began;sendStarted=0;
+                if(duration>maxSendMs.load())maxSendMs=duration;
+                if(duration>=100)++slowSends;
+                if(ok){sent.mark();sentBytes.mark(len+4);}
+                return ok;
             }))break;
         }
-        live=false;shutdown(client.s,SD_BOTH);enc.stop();input.join();
-        std::cout<<"Disconnected. Input released.\n"<<std::flush;
+        live=false;shutdown(client.s,SD_BOTH);enc.stop();input.join();monitor.join();
+        log.write("Disconnected. Input released. Session "+std::to_string(session));
     }
     return 0;
 }

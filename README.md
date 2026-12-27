@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.3 / Windows host 0.1.1 proof of concept
+# Wx Remote Desktop — Android 0.1.4 / Windows host 0.1.2 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -126,3 +126,28 @@ cursor mapping, S Pen hover/tap/drag, physical keyboard Ctrl/Shift/Alt shortcuts
 keyboard cover typing, Samsung OSK, Bluetooth mouse wheel and dragging,
 zoom/pan, reconnection, disconnect/release keys, foreground/background.
 Record decoder FPS, actual screen resolution, GPU utilization, latency and issues.
+
+
+## Diagnostics (host 0.1.2 / Android 0.1.4)
+Two-finger pinch and simultaneous midpoint pan work in either direct or Pan mode;
+a second finger cancels the pending direct touch/drag, and lifting one finger
+does not send a new remote click. Single finger Pan, stylus, keyboard and mouse
+paths remain as before. Device-specific gesture delivery must be tested.
+The Android **Stats** button shows a toggleable overlay. **Copy Diagnostics**
+copies the latest sample and up to 256 KiB of recent UTC log to the clipboard.
+A timestamped log is in the Android app-private logs directory (8 MiB per run cap).
+It records stream/lifecycle and decoder errors, bytes/AU reception, decoder
+submission/output, queue depth, SurfaceTexture timestamp change and Qt
+frameSwapped presentation counts (not physical panel scanout), rate and stage age,
+input packet count only (never input content), and stall classification.
+The host prints its log location under %LOCALAPPDATA%\WxRemoteDesktop\logs
+(timestamp UTC, 16 MiB per run cap). FFmpeg progress and stderr are drained by
+a dedicated thread; host snapshots show reported output frames, duplicate/drop
+counts, pipe and parsed AU flow, complete sends/bitrate, slow send duration,
+pending send, input packet count and stage age. Actual DXGI capture FPS separate
+from encoded output cannot be obtained from this subprocess without additional
+capture instrumentation; the display Hz and requested FPS are logged separately.
+The 2-second stall classifications are diagnostic only; no extra automatic
+recovery or encoding changes. Pairing and existing lifecycle recovery are unchanged.
+The wire protocol is unchanged from host 0.1.1/client 0.1.3, so either can be
+used for isolated testing; both new versions are recommended for correlated logs.
