@@ -1,0 +1,113 @@
+# Wx Remote Desktop — 0.1.0 proof of concept
+
+Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
+**Experimental, not an accepted release.** Do not expose TCP 47990 to the Internet.
+Use an explicitly selected trusted private LAN interface or an authenticated private
+VPN (e.g. WireGuard). The protocol authenticates a paired client with HMAC-SHA256
+but does **not** provide encryption or server identity; an active on-path attacker
+can relay or modify it. Host requires a fresh local YES for every connection.
+Never use on public/untrusted networks, or for sensitive work without a secure VPN.
+
+## Windows host
+
+Requirements: Windows 10/11, Visual Studio 2022 C++ desktop tools, CMake 3.21+
+and a separately obtained trusted FFmpeg Windows build with ddagrab and the
+chosen H.264 encoder. FFmpeg is not bundled. This first revision uses FFmpeg
+as a native capture/encode subprocess, not a direct linked DXGI/MF pipeline.
+
+From a VS developer prompt:
+
+```powershell
+cmake -S host -B build-host -A x64
+cmake --build build-host --config Release
+.\build-host\Release\WxRemoteDesktopHost.exe 192.168.1.20 C:\ffmpeg\bin\ffmpeg.exe 60 80 h264_nvenc
+```
+
+Replace the IP and FFmpeg path. Use the PC's actual local LAN or VPN IPv4 address.
+Windows firewall: allow TCP 47990 only on the explicitly trusted private network.
+No external port forwarding. Exit with Ctrl+C; the encoder is in a kill-on-close job.
+Set the display to 3840x2160 and 100% scaling if that is the intended test.
+The POC requires exactly one active display (DXGI output 0) to prevent inaccurate
+input routing; uses the actual desktop resolution (no scaling).
+Select fps 15–120 and bitrate 5–150 Mbps. 60fps/80Mbps is the initial target,
+not measured performance. Start with 30fps/40Mbps to isolate GPU/decoder issues.
+Encoder choices:
+- h264_nvenc (default, NVIDIA; D3D11 capture directly to encoder)
+- h264_qsv (Intel; first version downloads/converts then encodes)
+- h264_amf (AMD; first version downloads/converts then encodes)
+- libx264 (CPU-only diagnostic fallback; not expected to sustain 4K60 on every PC)
+
+Check `ffmpeg -filters` for ddagrab and `ffmpeg -encoders` for the encoder.
+The host prints a random 64-hex-character pairing token on startup. It is valid
+for this host process only; it is not stored by the client. The host requests
+local confirmation before screen transmission/input injection. Type YES.
+A failed encoder or lost connection terminates the session and releases injected
+held buttons/keys. Host runs in the interactive desktop, not as a service;
+UAC secure desktop, Windows login and elevated apps are outside scope.
+
+## Android client
+
+Qt 6.8.3 Widgets, NDK r26b, API 35 / minimum API 30 (Android 11+).
+Based on user's Wx Android Template 0.1.4 (Vivid Blue, shell, dialog, keyboard
+insets). Uses Qt Network for the transport and C++ NDK MediaCodec directly,
+with output to an Android SurfaceTexture and OpenGL ES external-texture shader
+(no decoded-frame CPU readback). Android selects the decoder; actual codec,
+hardware acceleration and sustained performance require device testing.
+
+Use the Qt Android ARM64 kit (Qt Creator), or configure with its qt-cmake:
+
+```sh
+/path/to/Qt/6.8.3/android_arm64_v8a/bin/qt-cmake -S android-client -B build-android \
+  -DQT_HOST_PATH=/path/to/Qt/6.8.3/gcc_64 \
+  -DANDROID_SDK_ROOT=/path/to/android-sdk \
+  -DANDROID_NDK_ROOT=/path/to/android-sdk/ndk/26.1.10909125 \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30
+cmake --build build-android --target apk
+```
+
+Use Connect; enter host IPv4 and token; approve YES on Windows. Toolbar:
+- **Keyboard** opens Android keyboard; committed Unicode text is sent to Windows.
+- Physical USB/Bluetooth keyboard: standard virtual keys, modifiers, navigation,
+  function keys and common punctuation; non-US layouts, AltGr and keypad
+  distinctions need tests. IME composition is local; committed text only.
+- S Pen tap/drag, hover, finger direct touch, mouse move/buttons/wheel are forwarded.
+- **Pan** switches pointer/touch/stylus to local pan; pinch or wheel zooms, no
+  remote click in this mode. +/− zoom around centre; Fit resets. Direct mode
+  maps positions through current viewport; wheel scrolls Windows. Ctrl+wheel zooms.
+- Backgrounding disconnects to avoid retaining an invisible remote input session.
+
+The command/status bars stay visible. 8ms GUI redraw requests are independent of
+incoming frames but display refresh is controlled by OS/Qt. No claim of 120Hz
+panning yet; verify actual cadence on device. Host captures the cursor in video
+so cursor latency is still network-dependent. No local cursor overlay yet.
+
+## Protocol
+One ordered full-duplex TCP connection (video host→client, input client→host).
+32-byte random challenge; client HMAC-SHA256(challenge, ASCII token).
+After local approval, a 16-byte little-endian header (magic WXR1, width, height,
+fps); then 4-byte size + H.264 Annex-B access unit.
+FFmpeg inserts AUD markers; host waits for the next AUD (one-picture framing
+latency). Decoder requires leading SPS/PPS plus first IDR. Queue bounded to
+12 access units / 32 MiB; overload disconnects rather than silently discarding
+dependent pictures. Input protocol fixed 16 bytes, validated on host.
+No UDP, audio, discovery, clipboard, encryption, reconnect or adaptive bitrate.
+Never use outside trusted LAN/VPN. Future: native DXGI/MF or direct vendor
+encoder, authenticated encryption, lower latency framing, local cursor,
+multi-monitor, independently paced rendering, Windows client.
+
+## Verification and first device test
+Host/Android build and physical end-to-end test required. Run shared tests:
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror tests/protocol_test.cpp -o protocol_test
+./protocol_test
+ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=3840x2160:rate=30 \
+  -frames:v 30 -c:v libx264 -preset ultrafast -tune zerolatency -threads 4 \
+  -g 15 -bf 0 -bsf:v h264_metadata=aud=insert -f h264 sample.h264
+g++ -std=c++17 -Wall -Wextra -Werror tests/stream_test.cpp -o stream_test
+./stream_test sample.h264
+```
+Test 30 first, then 60 and 120 if hardware allows. Verify static text, edge/corner
+cursor mapping, S Pen hover/tap/drag, physical keyboard Ctrl/Shift/Alt shortcuts,
+keyboard cover typing, Samsung OSK, Bluetooth mouse wheel and dragging,
+zoom/pan, reconnection, disconnect/release keys, foreground/background.
+Record decoder FPS, actual screen resolution, GPU utilization, latency and issues.
