@@ -1,4 +1,4 @@
-// Wx Remote Desktop 0.1.0 -- interactive Windows host, trusted LAN or VPN only.
+// Wx Remote Desktop 0.1.1 -- interactive Windows host, trusted LAN or VPN only.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
@@ -15,6 +15,13 @@
 #include <string>
 #include <cstring>
 #include <memory>
+#include <filesystem>
+#include <fstream>
+#include <codecvt>
+#include <locale>
+#include "config.hpp"
+#include <wincrypt.h>
+#include "resource.h"
 
 #pragma comment(lib,"ws2_32.lib")
 #pragma comment(lib,"bcrypt.lib")
@@ -116,15 +123,16 @@ struct Encoder {
         // All commands are local arguments, never client-controlled. No shell.
         std::wstring filter=L"ddagrab=output_idx="+std::to_wstring(output)+L":framerate="+std::to_wstring(fps)+L":draw_mouse=1";
         std::wstring options;
-        if(encoder==L"h264_nvenc")options=L" -preset p1 -tune ull -rc cbr -zerolatency 1";
-        else if(encoder==L"h264_qsv"){filter+=L",hwdownload,format=bgra,format=nv12";options=L" -preset veryfast -async_depth 1";}
-        else if(encoder==L"h264_amf"){filter+=L",hwdownload,format=bgra,format=nv12";options=L" -usage ultralowlatency";}
+        bool hevc=encoder.find(L"hevc_")==0;
+        if(encoder==L"h264_nvenc"||encoder==L"hevc_nvenc")options=L" -preset p1 -tune ull -rc cbr -zerolatency 1";
+        else if((encoder==L"h264_qsv"||encoder==L"hevc_qsv")){filter+=L",hwdownload,format=bgra,format=nv12";options=L" -preset veryfast -async_depth 1";}
+        else if((encoder==L"h264_amf"||encoder==L"hevc_amf")){filter+=L",hwdownload,format=bgra,format=nv12";options=L" -usage ultralowlatency";}
         else if(encoder==L"libx264"){filter+=L",hwdownload,format=bgra,format=yuv420p";options=L" -preset ultrafast -tune zerolatency";}
         else return false;
         auto rate=std::to_wstring(mbps)+L"M";
         std::wstring command=L"\""+ffmpeg+L"\" -hide_banner -loglevel warning -nostdin -filter_complex "+filter+
             L" -an -c:v "+encoder+options+L" -b:v "+rate+L" -maxrate "+rate+L" -bufsize "+std::to_wstring(mbps*1000/fps*2)+L"k -g "+std::to_wstring(gop)+
-            L" -bf 0 -bsf:v h264_metadata=aud=insert -flush_packets 1 -f h264 pipe:1";
+            L" -bf 0 -bsf:v "+std::wstring(hevc?L"hevc_metadata":L"h264_metadata")+L"=aud=insert -flush_packets 1 -f "+(hevc?L"hevc":L"h264")+L" pipe:1";
         STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;
         si.hStdOutput=writePipe.h;si.hStdError=GetStdHandle(STD_ERROR_HANDLE);si.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
         PROCESS_INFORMATION pi{};
@@ -138,19 +146,79 @@ struct Encoder {
         ResumeThread(thread.h);
         return true;
     }
+    bool ready(){ // actual capture/encode output, not just advertised encoder support
+        for(int i=0;i<200;++i){DWORD available=0;
+            if(!PeekNamedPipe(readPipe.h,nullptr,0,nullptr,&available,nullptr))return false;
+            if(available)return true;
+            if(WaitForSingleObject(process.h,50)!=WAIT_TIMEOUT)return false;
+        }return false;
+    }
     void stop(){if(process.h)TerminateProcess(process.h,0);}
 };
+static std::wstring utf16(const std::string& s){return std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>>{}.from_bytes(s);}
+static std::string utf8(const std::wstring& s){return std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>>{}.to_bytes(s);}
+static std::wstring protectToken(const std::string& token){
+    DATA_BLOB in{DWORD(token.size()),reinterpret_cast<BYTE*>(const_cast<char*>(token.data()))},out{};
+    if(!CryptProtectData(&in,L"Wx Remote Desktop pairing",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&out))throw std::runtime_error("Cannot protect pairing token");
+    std::wostringstream h;for(DWORD i=0;i<out.cbData;++i)h<<std::hex<<std::setw(2)<<std::setfill(L'0')<<unsigned(out.pbData[i]);LocalFree(out.pbData);return h.str();
+}
+static std::string unprotectToken(const std::wstring& h){
+    if(h.empty()||h.size()%2||h.find_first_not_of(L"0123456789abcdefABCDEF")!=std::wstring::npos)throw std::runtime_error("Invalid protected token");
+    Bytes bytes;for(size_t i=0;i<h.size();i+=2)bytes.push_back(uint8_t(std::stoi(h.substr(i,2),nullptr,16)));
+    DATA_BLOB in{DWORD(bytes.size()),bytes.data()},out{};
+    if(!CryptUnprotectData(&in,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&out))throw std::runtime_error("Cannot decrypt pairing token");
+    std::string token(reinterpret_cast<char*>(out.pbData),out.cbData);LocalFree(out.pbData);
+    if(token.size()!=64||token.find_first_not_of("0123456789abcdef")!=std::string::npos)throw std::runtime_error("Invalid token");return token;
+}
+static bool allowedEncoder(const std::wstring& e){return e==L"auto"||e==L"h264_nvenc"||e==L"h264_qsv"||e==L"h264_amf"||e==L"libx264"||e==L"hevc_nvenc"||e==L"hevc_qsv"||e==L"hevc_amf";}
+static std::wstring defaultAddress(){
+    char name[256]{};if(gethostname(name,sizeof(name))!=0)return L"";
+    addrinfo hints{},*addresses=nullptr;hints.ai_family=AF_INET;
+    if(getaddrinfo(name,nullptr,&hints,&addresses))return L"";
+    std::wstring ip;for(auto* a=addresses;a;a=a->ai_next){auto* s=reinterpret_cast<sockaddr_in*>(a->ai_addr);auto n=ntohl(s->sin_addr.s_addr);
+        if((n>>24)==10||(n>>16)==0xc0a8||(n>>20)==0xac1||(n>>22)==0x191){wchar_t buf[64]{};InetNtopW(AF_INET,&s->sin_addr,buf,64);ip=buf;break;}}
+    freeaddrinfo(addresses);return ip;
+}
+struct DialogData{config::Values* v;std::string* token;};
+static INT_PTR CALLBACK settingsDialog(HWND h,UINT msg,WPARAM wp,LPARAM lp){
+    auto* d=reinterpret_cast<DialogData*>(GetWindowLongPtrW(h,DWLP_USER));
+    if(msg==WM_INITDIALOG){d=reinterpret_cast<DialogData*>(lp);SetWindowLongPtrW(h,DWLP_USER,reinterpret_cast<LONG_PTR>(d));
+        for(auto f:std::initializer_list<std::pair<int,const wchar_t*>>{{IDC_IP,L"bindAddress"},{IDC_PORT,L"port"},{IDC_FFMPEG,L"ffmpegPath"},{IDC_FPS,L"fps"},{IDC_RATE,L"bitrateMbps"},{IDC_ENCODER,L"encoder"}})SetDlgItemTextW(h,f.first,d->v->at(f.second).c_str());
+        SetDlgItemTextW(h,IDC_TOKEN,utf16(*d->token).c_str());return TRUE;}
+    if(msg==WM_COMMAND&&LOWORD(wp)==IDCANCEL){EndDialog(h,IDCANCEL);return TRUE;}
+    if(msg==WM_COMMAND&&LOWORD(wp)==IDOK){
+        auto copy=*d->v;wchar_t buf[4096]{};
+        for(auto f:std::initializer_list<std::pair<int,const wchar_t*>>{{IDC_IP,L"bindAddress"},{IDC_PORT,L"port"},{IDC_FFMPEG,L"ffmpegPath"},{IDC_FPS,L"fps"},{IDC_RATE,L"bitrateMbps"},{IDC_ENCODER,L"encoder"}}){GetDlgItemTextW(h,f.first,buf,4096);copy[f.second]=buf;}
+        try {config::integer(copy,L"port",1,65535);config::integer(copy,L"fps",15,120);config::integer(copy,L"bitrateMbps",5,150);
+            IN_ADDR a{};if(InetPtonW(AF_INET,copy[L"bindAddress"].c_str(),&a)!=1||a.s_addr==INADDR_ANY||!allowedEncoder(copy[L"encoder"])||GetFileAttributesW(copy[L"ffmpegPath"].c_str())==INVALID_FILE_ATTRIBUTES)throw std::runtime_error("Invalid address, encoder or FFmpeg path");
+            *d->v=copy;EndDialog(h,IDOK);
+        }catch(...){MessageBoxW(h,L"Check local IPv4, port, FFmpeg path, encoder, fps and rate.",L"Invalid settings",MB_OK|MB_ICONWARNING);}return TRUE;}
+    return FALSE;
+}
 int wmain(int argc,wchar_t** argv) {
-    if(argc<3 || argc>7){
-        std::wcerr<<L"Usage: WxRemoteDesktopHost.exe <bind-IPv4> <full-path-to-ffmpeg.exe> [fps=60] [Mbps=80] [h264_nvenc|h264_qsv|h264_amf|libx264] [DXGI output=0]\n"
-            L"Use a trusted private LAN/VPN address. Never forward this port to the Internet. Exit with Ctrl+C.\n";return 2;}
-    int fps=60,mbps=80,output=0;
-    try{if(argc>3)fps=std::stoi(argv[3]);if(argc>4)mbps=std::stoi(argv[4]);if(argc>6)output=std::stoi(argv[6]);}
-    catch(...){return 2;}
-    if(fps<15||fps>120||mbps<5||mbps>150||output!=0){std::cerr<<"Invalid options; POC supports DXGI output 0 only.\n";return 2;}
-    std::wstring encoder=argc>5?argv[5]:L"h264_nvenc";
-    if(encoder!=L"h264_nvenc"&&encoder!=L"h264_qsv"&&encoder!=L"h264_amf"&&encoder!=L"libx264")return 2;
-    if(GetFileAttributesW(argv[2])==INVALID_FILE_ATTRIBUTES){std::cerr<<"FFmpeg executable not found.\n";return 2;}
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WSADATA ws{};if(WSAStartup(MAKEWORD(2,2),&ws))return 1;
+    wchar_t local[4096]{};if(!GetEnvironmentVariableW(L"LOCALAPPDATA",local,4096))return 1;
+    auto dir=std::filesystem::path(local)/L"WxRemoteDesktop";auto path=dir/L"WxRemoteDesktopHost.json";
+    config::Values v{{L"bindAddress",defaultAddress()},{L"port",L"48990"},{L"ffmpegPath",L"C:\\ffmpeg\\bin\\ffmpeg.exe"},{L"fps",L"60"},{L"bitrateMbps",L"63"},{L"encoder",L"auto"},{L"protectedToken",L""}};
+    std::string token;int fps=60,mbps=63,output=0,listenPort=48990;
+    try{
+        std::filesystem::create_directories(dir);
+        if(std::filesystem::exists(path)){std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error("Cannot read config");
+            std::string raw((std::istreambuf_iterator<char>(in)),{});if(raw.size()>65536)throw std::runtime_error("Config too large");
+            auto saved=config::parse(utf16(raw));for(auto& kv:saved)v[kv.first]=kv.second;}
+        if(v[L"protectedToken"].empty()){Digest secret{};if(!random(secret))return 1;token=hex(secret);v[L"protectedToken"]=protectToken(token);}
+        else token=unprotectToken(v[L"protectedToken"]);
+        if(argc>1){if(argc<3||argc>7)throw std::runtime_error("Usage: host <IPv4> <ffmpeg> [fps] [Mbps] [encoder] [output=0]");v[L"bindAddress"]=argv[1];v[L"ffmpegPath"]=argv[2];
+            if(argc>3)v[L"fps"]=argv[3];if(argc>4)v[L"bitrateMbps"]=argv[4];if(argc>5)v[L"encoder"]=argv[5];if(argc>6&&std::wstring(argv[6])!=L"0")throw std::runtime_error("Only output 0 supported");}
+        else {DialogData d{&v,&token};if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_SETTINGS),nullptr,settingsDialog,reinterpret_cast<LPARAM>(&d))!=IDOK)return 0;}
+        fps=config::integer(v,L"fps",15,120);mbps=config::integer(v,L"bitrateMbps",5,150);listenPort=config::integer(v,L"port",1,65535);
+        if(!allowedEncoder(v[L"encoder"])||GetFileAttributesW(v[L"ffmpegPath"].c_str())==INVALID_FILE_ATTRIBUTES)throw std::runtime_error("Invalid encoder or FFmpeg path");
+        IN_ADDR ip{};if(InetPtonW(AF_INET,v[L"bindAddress"].c_str(),&ip)!=1||ip.s_addr==INADDR_ANY)throw std::runtime_error("Explicit local interface IPv4 required");
+        auto tmp=path;tmp+=L".tmp";{std::ofstream out(tmp,std::ios::binary|std::ios::trunc);out<<utf8(config::serialize(v));out.close();if(!out)throw std::runtime_error("Cannot save config");}
+        if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Cannot replace config");
+    }catch(const std::exception& e){std::cerr<<e.what()<<"\n";MessageBoxA(nullptr,e.what(),"Wx Remote Desktop",MB_OK|MB_ICONERROR);return 2;}
+    auto encoder=v[L"encoder"];std::wstring lastEncoder;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(GetSystemMetrics(SM_CMONITORS)!=1){std::cerr<<"POC requires exactly one active monitor to guarantee correct input alignment.\n";return 2;}
     MONITORINFO info{};info.cbSize=sizeof(info);
@@ -158,17 +226,14 @@ int wmain(int argc,wchar_t** argv) {
     RECT rect=info.rcMonitor;
     int width=rect.right-rect.left,height=rect.bottom-rect.top;
     if(width<2||height<2||width>4096||height>2160||width%2||height%2){std::cerr<<"Use an even-sized display up to 4096x2160.\n";return 2;}
-    WSADATA ws{};if(WSAStartup(MAKEWORD(2,2),&ws))return 1;
     Socket server;server.s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
     if(server.s==INVALID_SOCKET)return 1;
-    sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(uint16_t(port));
-    if(InetPtonW(AF_INET,argv[1],&addr.sin_addr)!=1||addr.sin_addr.s_addr==INADDR_ANY){std::cerr<<"Explicit local interface IPv4 address required.\n";return 2;}
+    sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(uint16_t(listenPort));
+    if(InetPtonW(AF_INET,v[L"bindAddress"].c_str(),&addr.sin_addr)!=1||addr.sin_addr.s_addr==INADDR_ANY){std::cerr<<"Explicit local interface IPv4 address required.\n";return 2;}
     BOOL exclusive=TRUE;setsockopt(server.s,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<char*>(&exclusive),sizeof(exclusive));
     if(bind(server.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))||listen(server.s,1)){std::cerr<<"Bind/listen error "<<WSAGetLastError()<<"\n";return 1;}
-    Digest secret{};if(!random(secret))return 1;
-    auto token=hex(secret);
-    std::cout<<"Wx Remote Desktop 0.1.0 | "<<width<<"x"<<height<<" @ "<<fps<<" Hz | port "<<port
-        <<"\nOne-time run pairing token (enter on Android): "<<token<<"\nTrusted LAN or VPN only; stream and input are NOT encrypted by this protocol.\n"<<std::flush;
+    std::cout<<"Wx Remote Desktop 0.1.1 | "<<width<<"x"<<height<<" @ "<<fps<<" Hz | port "<<listenPort
+        <<"\nPersistent pairing token (enter on Android): "<<token<<"\nTrusted LAN or VPN only; stream and input are NOT encrypted by this protocol.\n"<<std::flush;
     for(;;){
         Socket client;client.s=accept(server.s,nullptr,nullptr);
         if(client.s==INVALID_SOCKET)break;
@@ -177,12 +242,23 @@ int wmain(int argc,wchar_t** argv) {
         setsockopt(client.s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout));
         setsockopt(client.s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&on),sizeof(on));
         if(!authenticate(client.s,token)){std::cerr<<"Rejected authentication\n";continue;}
-        // Explicit confirmation on the host before screen or input access.
-        std::cout<<"Authenticated client requests control. Type YES to allow: "<<std::flush;
-        std::string answer;if(!std::getline(std::cin,answer)||answer!="YES"){std::cerr<<"Denied\n";continue;}
-        Encoder enc;
-        if(!enc.start(argv[2],encoder,fps,mbps,fps,output)){std::cerr<<"Encoder launch failed "<<GetLastError()<<"\n";continue;}
-        auto hdr=packet(magic,width,height,fps);
+        uint8_t caps[4]{};if(!readAll(client.s,caps,4))continue;auto capabilities=get(caps);
+        if(!(capabilities&avcCapability)||(capabilities&~(avcCapability|hevcCapability)))continue;
+        std::cout<<"Authenticated client accepted.\n";
+        std::vector<std::wstring> choices;
+        if(encoder!=L"auto" && (encoder.find(L"hevc_")!=0||(capabilities&hevcCapability)))choices.push_back(encoder);
+        if(capabilities&hevcCapability && encoder==L"auto")choices.insert(choices.end(),{L"hevc_qsv",L"hevc_nvenc",L"hevc_amf"});
+        if(encoder==L"auto"||encoder.find(L"hevc_")==0)choices.insert(choices.end(),{L"h264_qsv",L"h264_nvenc",L"h264_amf",L"libx264"});
+        if(encoder==L"auto"&&!lastEncoder.empty()&&lastEncoder!=L"libx264"){
+            auto hit=std::find(choices.begin(),choices.end(),lastEncoder);
+            if(hit!=choices.end())std::rotate(choices.begin(),hit,hit+1);
+        }
+        std::unique_ptr<Encoder> selected;std::wstring actual;
+        for(auto& choice:choices){std::wcout<<L"Trying "<<choice<<std::endl;
+            auto candidate=std::make_unique<Encoder>();if(candidate->start(v[L"ffmpegPath"],choice,fps,mbps,fps,output)&&candidate->ready()){actual=choice;selected=std::move(candidate);break;}candidate->stop();}
+        if(!selected){std::cerr<<"No usable encoder\n";continue;}
+        lastEncoder=actual;auto& enc=*selected;bool hevc=actual.find(L"hevc_")==0;std::wcout<<L"Selected "<<actual<<std::endl;
+        auto hdr=packet(hevc?hevcMagic:magic,width,height,fps);
         if(!sendAll(client.s,hdr.data(),hdr.size())){enc.stop();continue;}
         timeout=0;setsockopt(client.s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout));
         std::atomic<bool> live{true};
@@ -193,7 +269,7 @@ int wmain(int argc,wchar_t** argv) {
             }
             live=false;shutdown(client.s,SD_BOTH);enc.stop();
         });
-        AccessUnits parser;std::array<uint8_t,65536> bytes{};DWORD n=0;
+        AccessUnits parser(hevc);std::array<uint8_t,65536> bytes{};DWORD n=0;
         while(live&&ReadFile(enc.readPipe.h,bytes.data(),DWORD(bytes.size()),&n,nullptr)&&n){
             if(!parser.feed(bytes.data(),n,[&](const uint8_t* p,size_t len){
                 uint8_t lenBytes[4];put(lenBytes,uint32_t(len));

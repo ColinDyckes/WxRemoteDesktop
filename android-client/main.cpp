@@ -21,6 +21,15 @@
 #include <QMessageAuthenticationCode>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QFile>
+#include <QFileInfo>
+#include <QDir>
+#include <QStandardPaths>
+#include <QCheckBox>
+#include <QSpinBox>
 #include <QPushButton>
 #include <QLineEdit>
 #include <QHostAddress>
@@ -86,7 +95,13 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
     double pinchDistance_=0,zoom_=1;
     QPointF pan_;
     int srcW_=3840,srcH_=2160;
-    QTimer redraw_;
+    QTimer redraw_,hold_;
+    QPointF pressPoint_;bool pressPending_=false,pressDragging_=false;
+    void startPress(QPointF p){pressPoint_=p;pressPending_=true;pressDragging_=false;hold_.start(500);}
+    void updatePress(QPointF p){if(pressPending_&&QLineF(pressPoint_,p).length()>8){hold_.stop();pressPending_=false;pressDragging_=true;move(pressPoint_,true);emitPacket(Button,1,1);}if(pressDragging_)move(p,true);}
+    void endPress(QPointF p){hold_.stop();if(pressPending_){move(p,true);emitPacket(Button,1,1);emitPacket(Button,1,0);}else if(pressDragging_){move(p,true);emitPacket(Button,1,0);}pressPending_=pressDragging_=false;}
+    void cancelPress(){hold_.stop();if(pressDragging_)emitPacket(Button,1,0);pressPending_=pressDragging_=false;}
+
     Viewport viewport() const {return Viewport::fit(qMax(1,width()),qMax(1,height()),srcW_,srcH_,zoom_,pan_.x(),pan_.y());}
     void identity(){for(int i=0;i<16;++i)matrix_[i]=(i%5==0?1.0f:0.0f);}
     void emitPacket(Kind k,uint32_t a=0,uint32_t b=0){if(active_&&send)send(packet(k,a,b));}
@@ -119,20 +134,21 @@ public:
     explicit VideoView(QWidget* parent=nullptr):QOpenGLWidget(parent){
         setMouseTracking(true);setFocusPolicy(Qt::StrongFocus);setAttribute(Qt::WA_AcceptTouchEvents);
         setAttribute(Qt::WA_InputMethodEnabled);setInputMethodHints(Qt::ImhNoPredictiveText|Qt::ImhSensitiveData);
+        hold_.setSingleShot(true);connect(&hold_,&QTimer::timeout,this,[this]{if(pressPending_){pressPending_=false;move(pressPoint_,true);emitPacket(Button,2,1);emitPacket(Button,2,0);}});
         identity();redraw_.setTimerType(Qt::PreciseTimer);redraw_.setInterval(8);
         connect(&redraw_,&QTimer::timeout,this,[this]{if(active_)update();});
     }
     ~VideoView() override {if(context())makeCurrent();cleanup();if(context())doneCurrent();}
-    bool begin(int w,int h,int fps){
+    bool begin(int w,int h,int fps,bool hevc,bool reset=true){
         if(!native_||!shader_||!shader_->isLinked())return false;
-        srcW_=w;srcH_=h;shown_=0;haveFrame_=false;resetView();
+        srcW_=w;srcH_=h;shown_=0;haveFrame_=false;if(reset)resetView();
         surfaceTexture_.callMethod<void>("setDefaultBufferSize","(II)V",w,h);
-        active_=decoder.start(native_,w,h,fps);
+        active_=decoder.start(native_,w,h,fps,hevc);
         if(active_)redraw_.start();
         return active_;
     }
     void end(){release();active_=false;redraw_.stop();decoder.stop();haveFrame_=false;update();}
-    void release(){emitPacket(Release);touchDown_=mousePan_=tabletPan_=false;tabletButton_=0;pinchDistance_=0;}
+    void release(){cancelPress();emitPacket(Release);touchDown_=mousePan_=tabletPan_=false;tabletButton_=0;pinchDistance_=0;}
     void panMode(bool b){release();panMode_=b;setFocus();}
     void zoomStep(bool in){zoomAt(in?1.25:0.8,QPointF(width()/2.0,height()/2.0));setFocus();}
     void resetView(){zoom_=1;pan_=QPointF();update();}
@@ -219,18 +235,18 @@ protected:
         if(e->type()==QEvent::TabletPress){
             setFocus();last_=p;
             if(panMode_)tabletPan_=true;
-            else if(move(p)){tabletButton_=buttonId(e->button());if(!tabletButton_)tabletButton_=1;emitPacket(Button,tabletButton_,1);}
+            else if(move(p)){tabletButton_=buttonId(e->button());if(!tabletButton_)tabletButton_=1;if(tabletButton_==1)startPress(p);else emitPacket(Button,tabletButton_,1);}
         }else if(e->type()==QEvent::TabletMove){
-            if(panMode_){if(tabletPan_)localDrag(p);}else move(p,tabletButton_!=0);
+            if(panMode_){if(tabletPan_)localDrag(p);}else if(tabletButton_==1)updatePress(p);else move(p,tabletButton_!=0);
         }else if(e->type()==QEvent::TabletRelease){
-            if(tabletButton_){move(p,true);emitPacket(Button,tabletButton_,0);tabletButton_=0;}tabletPan_=false;
+            if(tabletButton_){if(tabletButton_==1)endPress(p);else {move(p,true);emitPacket(Button,tabletButton_,0);}tabletButton_=0;}tabletPan_=false;
         }
         e->accept();
     }
     bool event(QEvent* e) override {
         if(e->type()==QEvent::TouchBegin||e->type()==QEvent::TouchUpdate||e->type()==QEvent::TouchEnd||e->type()==QEvent::TouchCancel){
             auto* t=static_cast<QTouchEvent*>(e);auto pts=t->points();
-            if(e->type()==QEvent::TouchCancel||pts.isEmpty()){if(touchDown_)emitPacket(Button,1,0);touchDown_=false;pinchDistance_=0;e->accept();return true;}
+            if(e->type()==QEvent::TouchCancel||pts.isEmpty()){if(touchDown_)cancelPress();touchDown_=false;pinchDistance_=0;e->accept();return true;}
             auto p=pts.first().position();
             if(panMode_){
                 if(pts.size()>=2&&e->type()!=QEvent::TouchEnd){
@@ -243,9 +259,9 @@ protected:
                     pinchDistance_=0;
                 }
             }else if(e->type()==QEvent::TouchBegin){
-                setFocus();touchDown_=move(p);if(touchDown_)emitPacket(Button,1,1);
-            }else if(e->type()==QEvent::TouchUpdate&&touchDown_)move(p,true);
-            else if(e->type()==QEvent::TouchEnd&&touchDown_){move(p,true);emitPacket(Button,1,0);touchDown_=false;}
+                setFocus();touchDown_=move(p);if(touchDown_)startPress(p);
+            }else if(e->type()==QEvent::TouchUpdate&&touchDown_)updatePress(p);
+            else if(e->type()==QEvent::TouchEnd&&touchDown_){endPress(p);touchDown_=false;}
             e->accept();return true;
         }
         // Accept Tab/F-keys etc rather than letting Qt focus-traversal or shortcuts intercept.
@@ -280,14 +296,35 @@ class RemoteWindow : public WxWidgets::AppWindow {
     QByteArray incoming_,token_;
     enum Phase {Idle,Nonce,Header,Frames} phase_=Idle;
     QString host_;
+    QByteArray savedToken_;
+    int port_=int(port);
+    bool allowHevc_=true,hevc_=false,background_=false,resume_=false,waitingForKey_=false;
+    Bytes vps_,sps_,pps_;
+    QString settingsPath(){return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)+"/WxRemoteDesktop.json";}
+    QString cryptPairing(const char* method,const QString& value){
+        auto j=QJniObject::fromString(value);return QJniObject::callStaticObjectMethod(
+            "com/colindyckes/wxwidgets/WxActivity",method,"(Ljava/lang/String;)Ljava/lang/String;",j.object<jstring>()).toString();}
+    void loadSettings(){QFile f(settingsPath());if(f.open(QIODevice::ReadOnly)){auto o=QJsonDocument::fromJson(f.readAll()).object();
+        host_=o.value("hostAddress").toString();port_=qBound(1,o.value("port").toInt(int(port)),65535);
+        savedToken_=cryptPairing("wxUnprotectPairing",o.value("protectedToken").toString()).toLatin1();allowHevc_=o.value("allowHevc").toBool(true);
+    }else host_=QSettings().value("host").toString();}
+    bool saveSettings(){QDir().mkpath(QFileInfo(settingsPath()).absolutePath());QSaveFile f(settingsPath());
+        if(!f.open(QIODevice::WriteOnly))return false;f.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner);
+        auto protectedToken=cryptPairing("wxProtectPairing",QString::fromLatin1(savedToken_));if(protectedToken.isEmpty())return false;
+        auto data=QJsonDocument(QJsonObject{{"hostAddress",host_},{"port",port_},{"protectedToken",protectedToken},{"allowHevc",allowHevc_}}).toJson();
+        return f.write(data)==data.size()&&f.commit();}
+    void startConnection(){if(phase_!=Idle||background_||savedToken_.size()!=64)return;token_=savedToken_;
+        phase_=Nonce;connect_->setEnabled(false);disconnect_->setEnabled(true);incoming_.clear();status("Connecting…");socket_.connectToHost(host_,uint16_t(port_));}
+
     QTimer timer_;
     int fps_=0,w_=0,h_=0;
     uint64_t lastFrames_=0;
     void status(QString s){status_->setText(s);}
     void finish(QString why){
-        phase_=Idle;view_->end();socket_.abort();incoming_.clear();token_.fill(0);token_.clear();
+        phase_=Idle;view_->end();socket_.abort();incoming_.clear();waitingForKey_=false;vps_.clear();sps_.clear();pps_.clear();token_.fill(0);token_.clear();
         connect_->setEnabled(true);disconnect_->setEnabled(false);status(why);
     }
+    void decoderFailure(QString why){if(hevc_&&allowHevc_){allowHevc_=false;saveSettings();finish("H.265 failed; retrying H.264");QTimer::singleShot(500,this,[this]{startConnection();});}else finish(why);}
     void consume(){
         incoming_+=socket_.readAll();
         if(incoming_.size()>qsizetype(maxFrame)*2){finish("Receive buffer exceeded");return;}
@@ -296,15 +333,19 @@ class RemoteWindow : public WxWidgets::AppWindow {
                 if(incoming_.size()<32)return;
                 auto nonce=incoming_.left(32);incoming_.remove(0,32);
                 auto mac=QMessageAuthenticationCode::hash(nonce,token_,QCryptographicHash::Sha256);
-                socket_.write(mac);token_.fill(0);token_.clear();phase_=Header;
-                status("Pairing sent. Type YES in the Windows host console.");
+                socket_.write(mac);token_.fill(0);token_.clear();
+                uint32_t caps=avcCapability;
+                if(allowHevc_){auto* probe=AMediaCodec_createDecoderByType("video/hevc");if(probe){caps|=hevcCapability;AMediaCodec_delete(probe);}}
+                uint8_t cap[4];put(cap,caps);socket_.write(reinterpret_cast<const char*>(cap),4);phase_=Header;
+                status("Paired; selecting host encoder…");
             }else if(phase_==Header){
                 if(incoming_.size()<16)return;
                 auto p=reinterpret_cast<const uint8_t*>(incoming_.constData());
                 auto m=get(p),w=get(p+4),h=get(p+8),f=get(p+12);
-                if(m!=magic||w<2||w>4096||h<2||h>2160||w%2||h%2||f<15||f>120){finish("Invalid stream header");return;}
+                if((m!=magic&&m!=hevcMagic)||w<2||w>4096||h<2||h>2160||w%2||h%2||f<15||f>120){finish("Invalid stream header");return;}
                 incoming_.remove(0,16);
-                if(!view_->begin(int(w),int(h),int(f))){finish("GPU surface not ready");return;}
+                hevc_=m==hevcMagic;
+                if(!view_->begin(int(w),int(h),int(f),hevc_)){finish("GPU surface not ready");return;}
                 w_=int(w);h_=int(h);fps_=int(f);lastFrames_=0;phase_=Frames;view_->setFocus();status("Waiting for first video frame...");
             }else if(phase_==Frames){
                 if(incoming_.size()<4)return;
@@ -313,41 +354,57 @@ class RemoteWindow : public WxWidgets::AppWindow {
                 if(incoming_.size()<qsizetype(4+len))return;
                 const auto p=reinterpret_cast<const uint8_t*>(incoming_.constData())+4;
                 Bytes data(p,p+len);incoming_.remove(0,4+len);
-                if(!view_->decoder.push(std::move(data))){finish("Decoder backlog or failure — lower host bitrate/frame rate and reconnect");return;}
+                bool key=false;
+                for(const auto& n:nals(data,hevc_)){
+                    auto save=[&](Bytes& target){target.assign(data.begin()+n.start,data.begin()+n.end);};
+                    if(hevc_&&n.type==32)save(vps_);
+                    if(n.type==(hevc_?33:7))save(sps_);
+                    if(n.type==(hevc_?34:8))save(pps_);
+                    if(hevc_?(n.type>=16&&n.type<=21):n.type==5)key=true;
+                }
+                if(background_)continue;
+                if(waitingForKey_){
+                    if(!key||sps_.empty()||pps_.empty()||(hevc_&&vps_.empty()))continue;
+                    if(!view_->begin(w_,h_,fps_,hevc_,false))continue;
+                    Bytes restart=vps_;restart.insert(restart.end(),sps_.begin(),sps_.end());restart.insert(restart.end(),pps_.begin(),pps_.end());restart.insert(restart.end(),data.begin(),data.end());data=std::move(restart);
+                    waitingForKey_=false;lastFrames_=0;view_->setFocus();
+                }
+                if(!view_->decoder.push(std::move(data))){decoderFailure("Decoder backlog or failure — lower host bitrate/frame rate and reconnect");return;}
             }else return;
         }
     }
     void connectDialog(){
         auto* form=new WxWidgets::Form(*layers,"Connect to Windows","Connect");
         auto* host=new QLineEdit(host_);host->setPlaceholderText("Windows LAN / VPN IPv4 address");
-        auto* token=new QLineEdit;token->setPlaceholderText("64-character pairing token");token->setEchoMode(QLineEdit::Password);
-        form->rows->addRow("Host IPv4",host);form->rows->addRow("Pairing token",token);
+        auto* token=new QLineEdit(QString::fromLatin1(savedToken_));token->setPlaceholderText("64-character pairing token");token->setEchoMode(QLineEdit::Password);
+        auto* portField=new QSpinBox;portField->setRange(1,65535);portField->setValue(port_);
+        auto* hevcField=new QCheckBox("Prefer hardware H.265 when available");hevcField->setChecked(allowHevc_);
+        form->rows->addRow("Host IPv4",host);form->rows->addRow("Port",portField);form->rows->addRow("Pairing token",token);form->rows->addRow("",hevcField);
         form->validate=[form,host,token]{
             QHostAddress a;
             if(!a.setAddress(host->text().trimmed())||a.protocol()!=QAbstractSocket::IPv4Protocol||!QRegularExpression("^[0-9a-fA-F]{64}$").match(token->text().trimmed()).hasMatch()){
                 form->showError("Enter an IPv4 address and the host's 64-character hexadecimal token.");return false;
             }return true;
         };
-        form->open([this,host,token](bool ok){
+        form->open([this,host,token,portField,hevcField](bool ok){
             if(!ok)return;
-            host_=host->text().trimmed();QSettings().setValue("host",host_);
-            token_=token->text().trimmed().toLower().toLatin1();token->clear();
-            phase_=Nonce;connect_->setEnabled(false);disconnect_->setEnabled(true);
-            incoming_.clear();status("Connecting…");
-            socket_.connectToHost(host_,uint16_t(port));
+            host_=host->text().trimmed();port_=portField->value();allowHevc_=hevcField->isChecked();
+            savedToken_=token->text().trimmed().toLower().toLatin1();token->clear();
+            if(!saveSettings()){status("Could not save JSON settings");return;}
+            startConnection();
         });
     }
 public:
-    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.2",10000,Body::OwnScrollBars){
+    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.3",10000,Body::OwnScrollBars){
         content->setContentsMargins(0,0,0,0);content->setSpacing(0);
         view_=new VideoView;content->addWidget(view_,1);status_=new QLabel("Start the Windows host, then Connect.");
         status_->setMargin(5);content->addWidget(status_);
         auto make=[&](QString s){auto* b=new QPushButton(s);b->setFocusPolicy(Qt::NoFocus);commandButtons->addWidget(b);return b;};
         connect_=make("Connect");disconnect_=make("Disconnect");disconnect_->setEnabled(false);
         auto* keyboard=make("Keyboard");auto* mode=make("Pan");mode->setCheckable(true);auto* minus=make("−");auto* plus=make("+");auto* fit=make("Fit");
-        host_=QSettings().value("host").toString();
+        loadSettings();
         connect(connect_,&QPushButton::clicked,this,[this]{connectDialog();});
-        connect(disconnect_,&QPushButton::clicked,this,[this]{view_->release();socket_.flush();finish("Disconnected");});
+        connect(disconnect_,&QPushButton::clicked,this,[this]{resume_=false;view_->release();socket_.flush();finish("Disconnected");});
         connect(keyboard,&QPushButton::clicked,view_,&VideoView::showKeyboard);
         connect(mode,&QPushButton::toggled,view_,&VideoView::panMode);
         connect(minus,&QPushButton::clicked,this,[this]{view_->zoomStep(false);});
@@ -355,20 +412,27 @@ public:
         connect(fit,&QPushButton::clicked,this,[this]{view_->resetView();});
         connect(&socket_,&QTcpSocket::connected,this,[this]{socket_.setSocketOption(QAbstractSocket::LowDelayOption,1);status("Receiving pairing challenge…");});
         connect(&socket_,&QTcpSocket::readyRead,this,[this]{consume();});
-        connect(&socket_,&QTcpSocket::disconnected,this,[this]{if(phase_!=Idle)finish("Host disconnected or denied connection");});
-        connect(&socket_,&QTcpSocket::errorOccurred,this,[this](auto){if(phase_!=Idle)finish(socket_.errorString());});
-        view_->surfaceError=[this](QString s){QTimer::singleShot(0,this,[this,s]{finish(s);});};
+        connect(&socket_,&QTcpSocket::disconnected,this,[this]{if(phase_!=Idle){if(background_||waitingForKey_)resume_=true;finish("Host disconnected or denied connection");}});
+        connect(&socket_,&QTcpSocket::errorOccurred,this,[this](auto){if(phase_!=Idle){if(background_||waitingForKey_)resume_=true;finish(socket_.errorString());}});
+        view_->surfaceError=[this](QString s){QTimer::singleShot(0,this,[this,s]{if(phase_!=Idle){if(background_||QGuiApplication::applicationState()!=Qt::ApplicationActive){waitingForKey_=true;status("Graphics paused");}else finish(s);}});};
         view_->send=[this](const Packet& p){
             if(phase_!=Frames)return;
             if(socket_.bytesToWrite()>65536){QTimer::singleShot(0,this,[this]{finish("Input connection stalled");});return;}
             socket_.write(reinterpret_cast<const char*>(p.data()),p.size());
         };
-        connect(qApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState s){if(s!=Qt::ApplicationActive&&phase_!=Idle){view_->release();socket_.flush();finish("Paused — reconnect to resume");}});
+        connect(qApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState s){
+            if(s==Qt::ApplicationHidden||s==Qt::ApplicationSuspended){background_=true;
+                if(phase_==Frames){waitingForKey_=true;view_->release();socket_.flush();view_->end();status("Video paused — session retained");}
+                else if(phase_!=Idle){resume_=true;finish("Connection paused");}}
+            else if(s==Qt::ApplicationActive){background_=false;if(resume_){resume_=false;QTimer::singleShot(350,this,[this]{startConnection();});}
+                else if(waitingForKey_){status("Resuming at next keyframe…");QTimer::singleShot(2500,this,[this]{if(waitingForKey_&&!background_){finish("Reconnecting after video pause");startConnection();}});}}
+            else view_->release();
+        });
         connect(&timer_,&QTimer::timeout,this,[this]{
-            if(phase_!=Frames)return;
-            auto error=view_->decoder.errorText();if(!error.isEmpty()){finish(error);return;}
+            if(phase_!=Frames||background_||waitingForKey_)return;
+            auto error=view_->decoder.errorText();if(!error.isEmpty()){decoderFailure(error);return;}
             uint64_t count=view_->decoder.rendered.load();
-            status(QString("%1 × %2 | host %3 fps | decoded %4 fps | H.264").arg(w_).arg(h_).arg(fps_).arg(count-lastFrames_));
+            status(QString("%1 × %2 | host %3 fps | decoded %4 fps | %5").arg(w_).arg(h_).arg(fps_).arg(count-lastFrames_).arg(hevc_?"H.265":"H.264"));
             lastFrames_=count;
         });timer_.start(1000);
     }

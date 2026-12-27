@@ -9,7 +9,10 @@ namespace wxrd {
 // All wire fields are unsigned little-endian 32-bit; signed values use two's complement.
 constexpr uint32_t magic = 0x31525857; // WXR1
 constexpr uint32_t maxFrame = 16 * 1024 * 1024;
-constexpr uint32_t port = 47990;
+constexpr uint32_t hevcMagic = 0x32525857; // WXR2 (HEVC video)
+constexpr uint32_t port = 48990;
+constexpr uint32_t avcCapability = 1, hevcCapability = 2;
+inline uint8_t nalType(uint8_t header,bool hevc){return hevc ? uint8_t((header>>1)&63) : uint8_t(header&31);}
 using Bytes = std::vector<uint8_t>;
 using Packet = std::array<uint8_t, 16>;
 enum Kind : uint32_t { Move=1, Button=2, Wheel=3, Key=4, Text=5, Release=6 };
@@ -35,7 +38,7 @@ inline bool validInput(const Packet& p) {
     }
 }
 struct Nal { size_t start, payload, end; uint8_t type; };
-inline std::vector<Nal> nals(const Bytes& b) {
+inline std::vector<Nal> nals(const Bytes& b,bool hevc=false) {
     std::vector<Nal> out;
     for(size_t i=0;i+3<b.size();) {
         size_t n=0;
@@ -45,7 +48,7 @@ inline std::vector<Nal> nals(const Bytes& b) {
         }
         if(n && i+n<b.size()) {
             if(!out.empty()) out.back().end=i;
-            out.push_back({i,i+n,b.size(),uint8_t(b[i+n]&31)});
+            out.push_back({i,i+n,b.size(),nalType(b[i+n],hevc)});
             i+=n+1;
         } else ++i;
     }
@@ -56,8 +59,9 @@ inline std::vector<Nal> nals(const Bytes& b) {
 class AccessUnits {
     Bytes data_;
     size_t scan_=0;
-    bool seenAud_=false;
+    bool seenAud_=false,hevc_=false;
 public:
+    explicit AccessUnits(bool hevc=false):hevc_(hevc){}
     template<class Emit> bool feed(const uint8_t* p,size_t n,Emit emit) {
         if(n>maxFrame || data_.size()+n>maxFrame) return false;
         data_.insert(data_.end(),p,p+n);
@@ -70,7 +74,7 @@ public:
                     h=4;
                 }
             }
-            if(h && (data_[i+h]&31)==9) {
+            if(h && nalType(data_[i+h],hevc_)==(hevc_?35:9)) {
                 if(seenAud_) {
                     if(!emit(data_.data(),i)) return false;
                     data_.erase(data_.begin(),data_.begin()+i);

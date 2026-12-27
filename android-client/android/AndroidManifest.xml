@@ -6,7 +6,7 @@
     <!-- %%INSERT_FEATURES -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <application android:name="org.qtproject.qt.android.bindings.QtApplication"
-        android:theme="@style/WxRemoteTheme" android:label="Wx Remote Desktop" android:extractNativeLibs="true" android:icon="@drawable/wx_template">
+        android:theme="@style/WxRemoteTheme" android:label="Wx Remote Desktop" android:allowBackup="false" android:extractNativeLibs="true" android:icon="@drawable/wx_template">
         <activity android:name="com.colindyckes.wxwidgets.WxActivity"
             android:exported="true"
             android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|keyboard|keyboardHidden|navigation|density"

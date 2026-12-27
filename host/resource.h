@@ -1,0 +1,8 @@
+#define IDD_SETTINGS 101
+#define IDC_IP 1001
+#define IDC_PORT 1002
+#define IDC_FFMPEG 1003
+#define IDC_FPS 1004
+#define IDC_RATE 1005
+#define IDC_ENCODER 1006
+#define IDC_TOKEN 1007

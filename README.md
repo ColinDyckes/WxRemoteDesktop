@@ -1,11 +1,11 @@
-# Wx Remote Desktop — Android 0.1.2 / Windows host 0.1.0 proof of concept
+# Wx Remote Desktop — Android 0.1.3 / Windows host 0.1.1 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
-**Experimental, not an accepted release.** Do not expose TCP 47990 to the Internet.
+**Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
 Use an explicitly selected trusted private LAN interface or an authenticated private
 VPN (e.g. WireGuard). The protocol authenticates a paired client with HMAC-SHA256
 but does **not** provide encryption or server identity; an active on-path attacker
-can relay or modify it. Host requires a fresh local YES for every connection.
+can relay or modify it. Possession of the persistent pairing secret authorizes control without a local confirmation.
 Never use on public/untrusted networks, or for sensitive work without a secure VPN.
 
 ## Windows host
@@ -24,7 +24,7 @@ cmake --build build-host --config Release
 ```
 
 Replace the IP and FFmpeg path. Use the PC's actual local LAN or VPN IPv4 address.
-Windows firewall: allow TCP 47990 only on the explicitly trusted private network.
+Windows firewall: allow TCP 48990 only on the explicitly trusted private network.
 No external port forwarding. Exit with Ctrl+C; the encoder is in a kill-on-close job.
 Set the display to 3840x2160 and 100% scaling if that is the intended test.
 The POC requires exactly one active display (DXGI output 0) to prevent inaccurate
@@ -32,15 +32,23 @@ input routing; uses the actual desktop resolution (no scaling).
 Select fps 15–120 and bitrate 5–150 Mbps. 60fps/80Mbps is the initial target,
 not measured performance. Start with 30fps/40Mbps to isolate GPU/decoder issues.
 Encoder choices:
-- h264_nvenc (default, NVIDIA; D3D11 capture directly to encoder)
+- h264_nvenc ( NVIDIA; D3D11 capture directly to encoder)
 - h264_qsv (Intel; first version downloads/converts then encodes)
 - h264_amf (AMD; first version downloads/converts then encodes)
 - libx264 (CPU-only diagnostic fallback; not expected to sustain 4K60 on every PC)
 
 Check `ffmpeg -filters` for ddagrab and `ffmpeg -encoders` for the encoder.
-The host prints a random 64-hex-character pairing token on startup. It is valid
-for this host process only; it is not stored by the client. The host requests
-local confirmation before screen transmission/input injection. Type YES.
+Double-click the host to open its native configuration dialog. Settings are saved
+to %LOCALAPPDATA%\WxRemoteDesktop\WxRemoteDesktopHost.json. The random 64-hex-digit
+token is retained using Windows DPAPI; copy it from the dialog or console.
+Android stores connection settings in app-private JSON with the token encrypted
+using Android Keystore. No YES prompt: a correct HMAC accepts the client.
+The revised host and client must be upgraded together.
+
+Choose auto to probe real capture/encoding output, preferring compatible hardware
+HEVC, then hardware AVC, then libx264. Explicit h264_qsv retains the proven
+MiniPC path. HEVC equivalents: hevc_qsv, hevc_nvenc, hevc_amf. The client
+can disable HEVC in Connect and retries AVC if HEVC decoding fails.
 A failed encoder or lost connection terminates the session and releases injected
 held buttons/keys. Host runs in the interactive desktop, not as a service;
 UAC secure desktop, Windows login and elevated apps are outside scope.
@@ -73,16 +81,16 @@ Use the Qt Android ARM64 kit (Qt Creator), or configure with its qt-cmake:
 cmake --build build-android --target apk
 ```
 
-Use Connect; enter host IPv4 and token; approve YES on Windows. Toolbar:
+Use Connect; enter host IPv4, port and token once. Toolbar:
 - **Keyboard** opens Android keyboard; committed Unicode text is sent to Windows.
 - Physical USB/Bluetooth keyboard: standard virtual keys, modifiers, navigation,
   function keys and common punctuation; non-US layouts, AltGr and keypad
   distinctions need tests. IME composition is local; committed text only.
-- S Pen tap/drag, hover, finger direct touch, mouse move/buttons/wheel are forwarded.
+- S Pen tap/drag, hover, finger direct touch, mouse move/buttons/wheel are forwarded. Stationary 500 ms stylus/finger press sends right-click; a moving press starts left drag.
 - **Pan** switches pointer/touch/stylus to local pan; pinch or wheel zooms, no
   remote click in this mode. +/− zoom around centre; Fit resets. Direct mode
   maps positions through current viewport; wheel scrolls Windows. Ctrl+wheel zooms.
-- Backgrounding disconnects to avoid retaining an invisible remote input session.
+- Backgrounding releases input and pauses local decoding while retaining the authenticated TCP session where Android permits. Foreground resumes on the next keyframe, or reconnects automatically using saved credentials when the socket or graphics context cannot be restored. Android process termination still requires launching the app and tapping Connect.
 
 The command/status bars stay visible. 8ms GUI redraw requests are independent of
 incoming frames but display refresh is controlled by OS/Qt. No claim of 120Hz
@@ -92,10 +100,9 @@ so cursor latency is still network-dependent. No local cursor overlay yet.
 ## Protocol
 One ordered full-duplex TCP connection (video host→client, input client→host).
 32-byte random challenge; client HMAC-SHA256(challenge, ASCII token).
-After local approval, a 16-byte little-endian header (magic WXR1, width, height,
-fps); then 4-byte size + H.264 Annex-B access unit.
+After HMAC, client sends a 4-byte little-endian codec capability mask (AVC=1, HEVC=2). Host sends a 16-byte header (WXR1 AVC or WXR2 HEVC, width, height, fps), then size-prefixed Annex-B access units.
 FFmpeg inserts AUD markers; host waits for the next AUD (one-picture framing
-latency). Decoder requires leading SPS/PPS plus first IDR. Queue bounded to
+latency). Decoder requires SPS/PPS plus first IDR for AVC, VPS/SPS/PPS plus an IRAP for HEVC. Queue bounded to
 12 access units / 32 MiB; overload disconnects rather than silently discarding
 dependent pictures. Input protocol fixed 16 bytes, validated on host.
 No UDP, audio, discovery, clipboard, encryption, reconnect or adaptive bitrate.

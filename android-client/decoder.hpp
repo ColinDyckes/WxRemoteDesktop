@@ -21,7 +21,7 @@ class Decoder {
     bool stop_=false;
     size_t queuedBytes_=0;
     ANativeWindow* window_=nullptr;
-    int width_=0,height_=0,fps_=0;
+    int width_=0,height_=0,fps_=0; bool hevc_=false;
     void fail(const char* why) {
         std::lock_guard<std::mutex> lock(mutex_);
         error=why;stop_=true;wake_.notify_all();
@@ -43,26 +43,27 @@ class Decoder {
                 }
             }
             if(!configured&&!current.empty()){
-                auto ns=wxrd::nals(current);
-                wxrd::Bytes sps,pps;bool idr=false;
+                auto ns=wxrd::nals(current,hevc_);
+                wxrd::Bytes vps,sps,pps;bool idr=false;
                 for(const auto& n:ns){
-                    if(n.type==7)sps.assign(current.begin()+n.start,current.begin()+n.end);
-                    if(n.type==8)pps.assign(current.begin()+n.start,current.begin()+n.end);
-                    if(n.type==5)idr=true;
+                    if(hevc_&&n.type==32)vps.assign(current.begin()+n.start,current.begin()+n.end);
+                    if(n.type==(hevc_?33:7))sps.assign(current.begin()+n.start,current.begin()+n.end);
+                    if(n.type==(hevc_?34:8))pps.assign(current.begin()+n.start,current.begin()+n.end);
+                    if(hevc_?(n.type>=16&&n.type<=21):n.type==5)idr=true;
                 }
-                if(sps.empty()||pps.empty()||!idr){failure="First picture lacks SPS/PPS/IDR";break;}
-                codec=AMediaCodec_createDecoderByType("video/avc");
+                if((hevc_&&vps.empty())||sps.empty()||pps.empty()||!idr){failure="First picture lacks SPS/PPS/IDR";break;}
+                codec=AMediaCodec_createDecoderByType(hevc_?"video/hevc":"video/avc");
                 if(!codec){failure="No H.264 decoder";break;}
                 auto* fmt=AMediaFormat_new();
                 if(!fmt){failure="Cannot create media format";break;}
-                AMediaFormat_setString(fmt,AMEDIAFORMAT_KEY_MIME,"video/avc");
+                AMediaFormat_setString(fmt,AMEDIAFORMAT_KEY_MIME,hevc_?"video/hevc":"video/avc");
                 AMediaFormat_setInt32(fmt,AMEDIAFORMAT_KEY_WIDTH,width_);
                 AMediaFormat_setInt32(fmt,AMEDIAFORMAT_KEY_HEIGHT,height_);
                 AMediaFormat_setInt32(fmt,AMEDIAFORMAT_KEY_FRAME_RATE,fps_);
                 AMediaFormat_setInt32(fmt,AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,int32_t(wxrd::maxFrame));
                 AMediaFormat_setInt32(fmt,"low-latency",1);
-                AMediaFormat_setBuffer(fmt,"csd-0",sps.data(),sps.size());
-                AMediaFormat_setBuffer(fmt,"csd-1",pps.data(),pps.size());
+                if(hevc_){vps.insert(vps.end(),sps.begin(),sps.end());vps.insert(vps.end(),pps.begin(),pps.end());AMediaFormat_setBuffer(fmt,"csd-0",vps.data(),vps.size());}
+                else {AMediaFormat_setBuffer(fmt,"csd-0",sps.data(),sps.size());AMediaFormat_setBuffer(fmt,"csd-1",pps.data(),pps.size());}
                 auto status=AMediaCodec_configure(codec,fmt,window_,nullptr,0);
                 AMediaFormat_delete(fmt);
                 if(status!=AMEDIA_OK){failure="MediaCodec configure failed";break;}
@@ -111,9 +112,9 @@ public:
     std::atomic<uint64_t> rendered{0};
     std::atomic<int> decodedW{0},decodedH{0};
     ~Decoder(){stop();}
-    bool start(ANativeWindow* surface,int w,int h,int fps) {
+    bool start(ANativeWindow* surface,int w,int h,int fps,bool hevc=false) {
         stop();if(!surface)return false;
-        window_=surface;ANativeWindow_acquire(window_);width_=w;height_=h;fps_=fps;rendered=0;decodedW=0;decodedH=0;
+        window_=surface;ANativeWindow_acquire(window_);width_=w;height_=h;fps_=fps;hevc_=hevc;rendered=0;decodedW=0;decodedH=0;
         {std::lock_guard<std::mutex> lock(mutex_);stop_=false;error.clear();queue_.clear();queuedBytes_=0;}
         thread_=std::thread(&Decoder::run,this);return true;
     }
