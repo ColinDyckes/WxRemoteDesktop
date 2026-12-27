@@ -86,9 +86,9 @@ jobs:
           fields = ("keystore_base64", "store_password", "key_password", "alias")
           if not all(isinstance(config.get(k), str) and config[k] for k in fields):
               raise SystemExit("Persistent signing secret has missing fields")
-          apks = list(pathlib.Path("build-android").rglob("*.apk"))
-          if len(apks) != 1:
-              raise SystemExit(f"Expected exactly one Android APK; found {len(apks)}")
+          apk = pathlib.Path("build-android/android-build/build/outputs/apk/debug/android-build-debug.apk")
+          if not apk.is_file():
+              raise SystemExit("Expected Qt Gradle debug APK is missing")
           tools = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
           signer = str(tools / "apksigner")
           out = "WxRemoteDesktop-0.1.1-arm64-signed.apk"
@@ -107,7 +107,7 @@ jobs:
               subprocess.run([
                   signer, "sign", "--ks", str(keystore), "--ks-type", "PKCS12",
                   "--ks-key-alias", config["alias"], "--ks-pass", "env:WX_STORE_PASS",
-                  "--key-pass", "env:WX_KEY_PASS", "--out", out, str(apks[0])
+                  "--key-pass", "env:WX_KEY_PASS", "--out", out, str(apk)
               ], env=env, check=True)
           report = subprocess.check_output([signer, "verify", "--verbose", "--print-certs", out], text=True)
           print(report)
