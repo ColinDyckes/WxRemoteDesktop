@@ -72,15 +72,57 @@ jobs:
             -DANDROID_SDK_ROOT="$ANDROID_HOME" -DANDROID_NDK_ROOT="$ANDROID_HOME/ndk/26.1.10909125" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DCMAKE_BUILD_TYPE=Debug
           cmake --build build-android --target apk --parallel 2
-      - name: Verify APK
+      - name: Sign and verify persistent APK
+        env:
+          WX_SIGNING_JSON: ${{ secrets.WX_REMOTE_DESKTOP_SIGNING_JSON }}
         run: |
-          find build-android -name '*.apk' -print
-          apk=$(find build-android -name '*.apk' -type f | head -n 1)
-          test -n "$apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk"
-          cp "$apk" WxRemoteDesktop-0.1.0-arm64-debug.apk
+          python - <<'PY_SIGN'
+          import base64, hashlib, json, os, pathlib, re, subprocess, tempfile
+
+          raw = os.environ.pop("WX_SIGNING_JSON", "")
+          if not raw:
+              raise SystemExit("Persistent Android signing secret is required")
+          config = json.loads(raw)
+          fields = ("keystore_base64", "store_password", "key_password", "alias")
+          if not all(isinstance(config.get(k), str) and config[k] for k in fields):
+              raise SystemExit("Persistent signing secret has missing fields")
+          apks = list(pathlib.Path("build-android").rglob("*.apk"))
+          if len(apks) != 1:
+              raise SystemExit(f"Expected exactly one Android APK; found {len(apks)}")
+          tools = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
+          signer = str(tools / "apksigner")
+          out = "WxRemoteDesktop-0.1.1-arm64-signed.apk"
+          env = dict(os.environ, WX_STORE_PASS=config["store_password"],
+                     WX_KEY_PASS=config["key_password"])
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+              keystore = pathlib.Path(tmp) / "signing.p12"
+              keystore.write_bytes(base64.b64decode(config["keystore_base64"], validate=True))
+              keystore.chmod(0o600)
+              certificate = subprocess.check_output([
+                  "keytool", "-exportcert", "-storetype", "PKCS12",
+                  "-keystore", str(keystore), "-storepass:env", "WX_STORE_PASS",
+                  "-alias", config["alias"]
+              ], env=env)
+              expected = hashlib.sha256(certificate).hexdigest()
+              subprocess.run([
+                  signer, "sign", "--ks", str(keystore), "--ks-type", "PKCS12",
+                  "--ks-key-alias", config["alias"], "--ks-pass", "env:WX_STORE_PASS",
+                  "--key-pass", "env:WX_KEY_PASS", "--out", out, str(apks[0])
+              ], env=env, check=True)
+          report = subprocess.check_output([signer, "verify", "--verbose", "--print-certs", out], text=True)
+          print(report)
+          actual = re.findall(r"Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)", report)
+          if [v.lower() for v in actual] != [expected]:
+              raise SystemExit("APK signer does not match persistent signing key")
+          subprocess.run([str(tools / "zipalign"), "-c", "4", out], check=True)
+          badging = subprocess.check_output([str(tools / "aapt"), "dump", "badging", out], text=True)
+          package = badging.splitlines()[0]
+          print(package)
+          if not all(v in package for v in ("name='com.colindyckes.wxremotedesktop'", "versionCode='2'", "versionName='0.1.1'")):
+              raise SystemExit("APK package/version mismatch")
+          PY_SIGN
       - uses: actions/upload-artifact@v4
         with:
-          name: WxRemoteDesktop-0.1.0-arm64-debug
-          path: WxRemoteDesktop-0.1.0-arm64-debug.apk
+          name: WxRemoteDesktop-0.1.1-arm64-signed
+          path: WxRemoteDesktop-0.1.1-arm64-signed.apk
           if-no-files-found: error

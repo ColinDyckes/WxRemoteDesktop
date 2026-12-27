@@ -1,4 +1,4 @@
-# Wx Remote Desktop — 0.1.0 proof of concept
+# Wx Remote Desktop — Android 0.1.1 / Windows host 0.1.0 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 47990 to the Internet.
@@ -46,6 +46,10 @@ held buttons/keys. Host runs in the interactive desktop, not as a service;
 UAC secure desktop, Windows login and elevated apps are outside scope.
 
 ## Android client
+
+V0.1.1 is a signing-only update: the CI APK is signed with a persistent project
+key. The previous debug APK must be uninstalled before installing this build;
+subsequent APKs signed with the same key are intended to install over it.
 
 Qt 6.8.3 Widgets, NDK r26b, API 35 / minimum API 30 (Android 11+).
 Based on user's Wx Android Template 0.1.4 (Vivid Blue, shell, dialog, keyboard
