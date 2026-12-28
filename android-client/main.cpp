@@ -370,7 +370,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
     }
     void diagnosticAction(bool exportFiles){
         log_.flush();sampleDiagnostics();
-        auto activity=QNativeInterface::QAndroidApplication::context();
+        QJniObject activity=QNativeInterface::QAndroidApplication::context();
         QString value;
         if(exportFiles)value=QFileInfo(logPath_).absolutePath();
         else{
@@ -384,7 +384,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         copy_->setEnabled(false);export_->setEnabled(false);diagResult_->setText(exportFiles?"Exporting logs…":"Copying…");diagTimer_.start();
     }
     void pollDiagnosticAction(){
-        auto activity=QNativeInterface::QAndroidApplication::context();
+        QJniObject activity=QNativeInterface::QAndroidApplication::context();
         auto result=activity.callObjectMethod("wxDiagnosticResult","()Ljava/lang/String;").toString();
         if(result.isEmpty())return;
         diagTimer_.stop();copy_->setEnabled(true);export_->setEnabled(true);diagResult_->setText(result);writeLog(result);
