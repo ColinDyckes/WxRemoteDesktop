@@ -63,6 +63,19 @@ int main() {
     assert(std::abs(clipped.u0-float((0-z.x)/z.w))<1e-6f);
     assert(std::abs(clipped.u1-float((1920-z.x)/z.w))<1e-6f);
     assert(std::abs(clipped.v0-.25f)<1e-6f&&std::abs(clipped.v1-.75f)<1e-6f);
+    PresentationGate gate;
+    assert(gate.request(0,false)); // first frame
+    assert(!gate.request(1,true)); // even urgent requests cannot interrupt composition
+    assert(!gate.request(2,false,true));
+    gate.swapped();
+    assert(!gate.request(7,false)&&gate.request(8,false));
+    gate.swapped();
+    assert(!gate.request(23,true)&&gate.request(24,true)); // gesture cadence
+    gate.swapped();
+    assert(gate.request(25,false,true)); // final transform can be submitted immediately
+    assert(!gate.request(124,false,true)&&gate.request(125,false,true)); // lost swap watchdog
+    assert(gate.watchdogs==1&&gate.requests==5);
+    gate.reset();assert(gate.requests==0&&gate.request(0,false));
     ReceivePacing pacing;assert(pacing.inspect(0,0)==ReceivePacing::Feed);
     assert(pacing.inspect(8,10)==ReceivePacing::Defer);
     assert(pacing.inspect(8,309)==ReceivePacing::Defer);

@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.6 / Windows host 0.1.2 proof of concept
+# Wx Remote Desktop — Android 0.1.7 / Windows host 0.1.2 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -174,3 +174,15 @@ and recovers by reconnecting (never discarding arbitrary inter-frames). Recovery
 is limited to three overload incidents per minute. No change to Windows host,
 wire format, target encoding or codec selection. Actual Android compositor
 behavior and gesture regression require device validation.
+
+## Android 0.1.7 presentation gate experiment
+Gesture updates only replace viewport state. A single GUI timer requests latest-texture
+paints with 8 ms normal and 16 ms gesture intervals, coalescing requests until Qt
+reports a swap (100 ms lost-update watchdog). Ending a gesture requests a final
+latest-frame repaint, and SurfaceTexture may skip obsolete decoded buffers. The
+compressed stream is not paused or purged. Stats includes gate requests,
+coalesces, watchdogs and estimated skipped decoded timestamps; these are not
+content-uniqueness measurements. Stats also offers Resync video, a deliberate
+reconnect with a fresh decoder/surface and preserved viewport when Refresh does
+not recover. Host, pairing and wire format are unchanged. Physical testing is
+required; this is not a confirmed fix for the stale-picture issue.

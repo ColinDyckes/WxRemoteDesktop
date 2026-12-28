@@ -14,6 +14,26 @@ struct VideoQuad {
                 float((x0-v.x)/v.w),float(1-(y1-v.y)/v.h),float((x1-v.x)/v.w),float(1-(y0-v.y)/v.h)};
     }
 };
+// GUI-thread render request gate. Coalesce intermediate viewport changes; never
+// deliberately request a second paint while a paint/composition is outstanding.
+// A watchdog recovers a lost/coalesced Qt update, not an in-flight GPU abort.
+struct PresentationGate {
+    static constexpr int64_t normalMs=8, gestureMs=16, watchdogMs=100;
+    int64_t requestedAt=-1,lastRequest=-1;
+    uint64_t requests=0,coalesced=0,watchdogs=0;
+    bool request(int64_t now,bool gesture,bool urgent=false){
+        if(requestedAt>=0){
+            if(now-requestedAt<watchdogMs){++coalesced;return false;}
+            ++watchdogs;requestedAt=-1;
+        }
+        if(!urgent&&lastRequest>=0&&now-lastRequest<(gesture?gestureMs:normalMs)){
+            ++coalesced;return false;
+        }
+        requestedAt=lastRequest=now;++requests;return true;
+    }
+    void swapped(){requestedAt=-1;}
+    void reset(){*this=PresentationGate{};}
+};
 struct ReceivePacing {
     static constexpr unsigned batch=4;
     static constexpr size_t highWater=8;

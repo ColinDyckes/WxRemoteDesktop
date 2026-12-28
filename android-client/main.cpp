@@ -99,6 +99,20 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
     double pinchDistance_=0,zoom_=1;
     bool pinchSequence_=false,twoFingerEnabled_=true,localGesture_=false;
     uint64_t lastRequestedOutput_=0;int64_t pollUntil_=0,lastPoll_=0;
+    PresentationGate presentationGate_;
+    bool viewportDirty_=false,urgentPaint_=false;
+    int64_t ptsStepNs_=0;
+    uint64_t skippedTextures_=0;
+    void requestPresentation(){
+        if(!active_)return;
+        auto now=monotonicMs();
+        auto output=decoder.rendered.load(std::memory_order_acquire);
+        if(output!=lastRequestedOutput_){lastRequestedOutput_=output;pollUntil_=now+80;}
+        if((viewportDirty_||refreshPending_||now<=pollUntil_||now-lastPoll_>=100)
+                &&presentationGate_.request(now,localGesture_,urgentPaint_)){
+            lastPoll_=now;urgentPaint_=false;update();
+        }
+    }
     bool refreshPending_=false,refreshPainted_=false;
     QString refreshReason_;
     int pairA_=-1,pairB_=-1;
@@ -128,7 +142,7 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
     void gestureZoom(double factor,QPointF previous,QPointF current){
         auto result=Viewport::gesture(qMax(1,width()),qMax(1,height()),srcW_,srcH_,zoom_,pan_.x(),pan_.y(),
             previous.x(),previous.y(),current.x(),current.y(),factor);
-        zoom_=result[0];pan_=QPointF(result[1],result[2]);update();
+        zoom_=result[0];pan_=QPointF(result[1],result[2]);viewportDirty_=true;
     }
     void zoomAt(double factor,QPointF anchor){gestureZoom(factor,anchor,anchor);}
     void constrain(){
@@ -136,7 +150,7 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
         double mx=qMax(0.0,(fit.w-width())/2),my=qMax(0.0,(fit.h-height())/2);
         pan_.setX(qBound(-mx,pan_.x(),mx));pan_.setY(qBound(-my,pan_.y(),my));
     }
-    void localDrag(QPointF p){if(!localGesture_){localGesture_=true;trace("Pan begin");}pan_+=p-last_;last_=p;constrain();update();}
+    void localDrag(QPointF p){if(!localGesture_){localGesture_=true;trace("Pan begin");}pan_+=p-last_;last_=p;constrain();viewportDirty_=true;}
     // Abandon the consumer before joining the producer: a paused SurfaceTexture
     // cannot drain decoder output and may otherwise block codec teardown.
     void abandonSurface(){
@@ -146,7 +160,7 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
         surface_=QJniObject();surfaceTexture_=QJniObject();
     }
     void stopVideo(){
-        redraw_.stop();active_=false;refreshPending_=refreshPainted_=false;decoder.requestStop();abandonSurface();decoder.stop();haveFrame_=false;awaitingSwap_=false;
+        redraw_.stop();active_=false;presentationGate_.reset();viewportDirty_=urgentPaint_=false;refreshPending_=refreshPainted_=false;decoder.requestStop();abandonSurface();decoder.stop();haveFrame_=false;awaitingSwap_=false;
     }
     void cleanup(){
         stopVideo();
@@ -172,6 +186,11 @@ public:
     Stage textureUpdates,presented,paints;
     std::atomic<uint64_t> unchangedTexture{0};
     double zoomFactor() const{return zoom_;}
+    QString presentationStats() const {
+        return QString("Gate requests %1 | coalesced %2 | watchdogs %3 | skipped decoded timestamps (est.) %4")
+            .arg(qulonglong(presentationGate_.requests)).arg(qulonglong(presentationGate_.coalesced))
+            .arg(qulonglong(presentationGate_.watchdogs)).arg(qulonglong(skippedTextures_));
+    }
     std::function<void(const Packet&)> send;
     std::function<void(QString)> surfaceError,eventLog;
     explicit VideoView(QWidget* parent=nullptr):QOpenGLWidget(parent){
@@ -179,15 +198,9 @@ public:
         setAttribute(Qt::WA_InputMethodEnabled);setInputMethodHints(Qt::ImhNoPredictiveText|Qt::ImhSensitiveData);
         hold_.setSingleShot(true);connect(&hold_,&QTimer::timeout,this,[this]{if(pressPending_){pressPending_=false;move(pressPoint_,true);emitPacket(Button,2,1);emitPacket(Button,2,0);}});
         identity();redraw_.setTimerType(Qt::PreciseTimer);redraw_.setInterval(8);
-        connect(&redraw_,&QTimer::timeout,this,[this]{
-            if(!active_)return;
-            auto now=monotonicMs();auto output=decoder.rendered.load(std::memory_order_acquire);
-            if(output!=lastRequestedOutput_){lastRequestedOutput_=output;pollUntil_=now+80;}
-            // Independent of any gesture: poll until late SurfaceTexture buffers can latch,
-            // with a periodic fallback even if a producer notification was missed.
-            if(now<=pollUntil_||now-lastPoll_>=100){lastPoll_=now;update();}
-        });
+        connect(&redraw_,&QTimer::timeout,this,[this]{requestPresentation();});
         connect(this,&QOpenGLWidget::frameSwapped,this,[this]{
+            presentationGate_.swapped();
             if(awaitingSwap_){presented.mark();awaitingSwap_=false;}
             if(refreshPainted_){refreshPainted_=false;trace("Refresh swapped: "+refreshReason_);}
         });
@@ -197,7 +210,7 @@ public:
         if(!context()||!isValid()||!shader_||!shader_->isLinked())return false;
         stopVideo();makeCurrent();bool ready=QOpenGLContext::currentContext()==context()&&createSurface();doneCurrent();
         if(!ready){abandonSurface();return false;}
-        srcW_=w;srcH_=h;haveFrame_=false;textureUpdates.reset();presented.reset();paints.reset();unchangedTexture=0;lastTextureTimestamp_=-1;awaitingSwap_=false;lastRequestedOutput_=0;pollUntil_=lastPoll_=0;if(reset){zoom_=1;pan_=QPointF();}
+        srcW_=w;srcH_=h;haveFrame_=false;textureUpdates.reset();presented.reset();paints.reset();unchangedTexture=0;lastTextureTimestamp_=-1;awaitingSwap_=false;lastRequestedOutput_=0;pollUntil_=lastPoll_=0;presentationGate_.reset();viewportDirty_=true;urgentPaint_=false;skippedTextures_=0;ptsStepNs_=int64_t(1000000/fps)*1000;if(reset){zoom_=1;pan_=QPointF();}
         surfaceTexture_.callMethod<void>("setDefaultBufferSize","(II)V",w,h);
         active_=decoder.start(native_,w,h,fps,hevc);
         if(active_)redraw_.start();
@@ -206,13 +219,13 @@ public:
     void end(){release();stopVideo();update();}
     void release(){cancelPress();emitPacket(Release);touchDown_=mousePan_=tabletPan_=false;tabletButton_=0;pinchDistance_=0;pinchSequence_=false;pairA_=pairB_=-1;finishLocalGesture("Gesture released");}
     void panMode(bool b){release();panMode_=b;setFocus();}
-    void zoomStep(bool in){zoomAt(in?1.25:0.8,QPointF(width()/2.0,height()/2.0));setFocus();}
+    void zoomStep(bool in){zoomAt(in?1.25:0.8,QPointF(width()/2.0,height()/2.0));refreshCanvas("Zoom step");setFocus();}
     void refreshCanvas(const QString& reason="Manual refresh"){
         trace(reason);refreshPending_=true;refreshPainted_=false;refreshReason_=reason;
-        // Force full widget and top-level composition, not a geometry reset or a decoder restart.
-        pollUntil_=monotonicMs()+100;update(rect());window()->update();
-        QTimer::singleShot(16,this,[this]{if(active_){update(rect());window()->update();}});
-        QTimer::singleShot(50,this,[this]{if(active_){update(rect());window()->update();}});
+        // Request one latest-frame paint; the gate waits for any outstanding swap.
+        // A short polling window consumes late decoder buffers without replaying them.
+        viewportDirty_=true;urgentPaint_=true;pollUntil_=monotonicMs()+120;
+        if(active_)requestPresentation();else update();
     }
     void setTwoFinger(bool enabled){
         twoFingerEnabled_=enabled;pinchDistance_=0;pairA_=pairB_=-1;
@@ -236,7 +249,7 @@ protected:
         if(!ok||!shader_->link()){if(surfaceError)surfaceError("External GPU texture shader unavailable: "+shader_->log());}
     }
     void paintGL() override {
-        paints.mark();
+        paints.mark();viewportDirty_=false;
         glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
         glDisable(GL_SCISSOR_TEST);glDisable(GL_DEPTH_TEST);glDisable(GL_STENCIL_TEST);glDisable(GL_BLEND);
         glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
@@ -244,6 +257,8 @@ protected:
         if(!active_||!shader_||!shader_->isLinked())return;
         auto r=decoder.rendered.load(std::memory_order_acquire);
         if(r){
+            // SurfaceTexture latches the latest available frame and may skip
+            // older decoded frames. It manages native buffer ownership/fences.
             surfaceTexture_.callMethod<void>("updateTexImage");
             QJniEnvironment env;
             auto stamp=surfaceTexture_.callMethod<jlong>("getTimestamp","()J");
@@ -251,6 +266,10 @@ protected:
                 auto arr=env->NewFloatArray(16);
                 if(arr){surfaceTexture_.callMethod<void>("getTransformMatrix","([F)V",arr);
                     env->GetFloatArrayRegion(arr,0,16,matrix_);env->DeleteLocalRef(arr);}
+                if(lastTextureTimestamp_>0&&ptsStepNs_>0&&stamp>lastTextureTimestamp_){
+                    const auto steps=(stamp-lastTextureTimestamp_+ptsStepNs_/2)/ptsStepNs_;
+                    if(steps>1)skippedTextures_+=uint64_t(steps-1);
+                }
                 lastTextureTimestamp_=stamp;textureUpdates.mark();awaitingSwap_=true;haveFrame_=true;
             }else ++unchangedTexture;
         }
@@ -410,7 +429,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
     void openLog(){
         auto dir=QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));dir.mkpath("logs");dir.cd("logs");
         logPath_=dir.filePath("WxRemoteDesktop_"+QDateTime::currentDateTimeUtc().toString("yyyyMMdd_HHmmss_zzz")+".log");
-        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.6 started");
+        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.7 started");
     }
     void diagnosticAction(bool exportFiles){
         log_.flush();sampleDiagnostics();
@@ -445,7 +464,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         auto rate=[&](uint64_t n,uint64_t old){return double(n>=old?n-old:n)*1000.0/double(std::max<int64_t>(1,now-previousSample_));};
         auto state=phase_==Idle?"idle":phase_==Nonce?"pairing":phase_==Header?"waiting for header":background_?"background":
             clientStall(now-decodeStart_,rxBytes_.age(now),rxFrames_.age(now),d.submitted.age(now),d.output.age(now),view_->textureUpdates.age(now),view_->presented.age(now));
-        lastSummary_=QString("Wx Remote Desktop 0.1.6 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
+        lastSummary_=QString("Wx Remote Desktop 0.1.7 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
             .arg(state).arg(w_).arg(h_).arg(fps_).arg(hevc_?"HEVC":"AVC").arg(d.codecName())
             .arg(rate(rx,prevRx_),0,'f',1).arg(rate(bytes,prevBytes_)*8/1000000.0,0,'f',2)
             .arg(rate(submitted,prevSubmitted_),0,'f',1).arg(rate(decoded,prevDecoded_),0,'f',1)
@@ -456,6 +475,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
             .arg(qulonglong(d.queueRejects.load())).arg(qulonglong(d.inputWaits.load())).arg(qulonglong(rx)).arg(qulonglong(decoded))
             .arg(qulonglong(present)).arg(qulonglong(inputPackets_.count.load())).arg(qulonglong(backgroundDrops_.count.load()))
             .arg(qulonglong(view_->unchangedTexture.load())).arg(qulonglong(view_->paints.count.load())).arg(view_->zoomFactor(),0,'f',2);
+        lastSummary_+="\n"+view_->presentationStats();
         previousSample_=now;prevBytes_=bytes;prevRx_=rx;prevSubmitted_=submitted;prevDecoded_=decoded;prevTexture_=texture;prevPresented_=present;
         if(phase_!=Idle){auto line=lastSummary_;writeLog(line.replace("\n"," | "));}
         // Keep multiline display and clipboard output independent of the flattened log entry.
@@ -555,7 +575,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         });
     }
 public:
-    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.6",10000,Body::OwnScrollBars){
+    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.7",10000,Body::OwnScrollBars){
         content->setContentsMargins(0,0,0,0);content->setSpacing(0);
         view_=new VideoView;content->addWidget(view_,1);status_=new QLabel("Start the Windows host, then Connect.");
         status_->setMargin(5);content->addWidget(status_);
@@ -567,6 +587,7 @@ public:
         auto* layout=new QVBoxLayout(diagPanel_);layout->setContentsMargins(8,5,8,5);diagText_=new QLabel("Waiting for diagnostics");diagText_->setWordWrap(true);diagText_->setMaximumWidth(740);
         layout->addWidget(diagText_);diagActions_=new QWidget;auto* actions=new QHBoxLayout(diagActions_);actions->setContentsMargins(5,0,5,0);
         auto* twoFinger=new QCheckBox("Two finger");twoFinger->setChecked(true);twoFinger->setFocusPolicy(Qt::NoFocus);actions->addWidget(twoFinger);
+        auto* resync=new QPushButton("Resync video");resync->setFocusPolicy(Qt::NoFocus);actions->addWidget(resync);
         copy_=new QPushButton("Copy Diagnostics");export_=new QPushButton("Export Diagnostics");diagResult_=new QLabel;diagResult_->setWordWrap(true);
         for(auto* button:{copy_,export_}){button->setFocusPolicy(Qt::NoFocus);actions->addWidget(button);}
         actions->addWidget(diagResult_,1);content->addWidget(diagActions_);diagActions_->hide();
@@ -578,6 +599,11 @@ public:
         view_->eventLog=[this](QString s){writeLog(s);};
         connect(twoFinger,&QCheckBox::toggled,view_,&VideoView::setTwoFinger);
         connect(refresh,&QPushButton::clicked,this,[this]{view_->refreshCanvas();});
+        connect(resync,&QPushButton::clicked,this,[this]{
+            if(phase_!=Frames||background_||recovering_)return;
+            writeLog("Manual video resync requested");
+            recovering_=true;recoveryAttempts_=0;scheduleRecovery("Manual video resync");
+        });
         consumeTimer_.setSingleShot(true);
         connect(&consumeTimer_,&QTimer::timeout,this,[this]{consume();});
         socket_.setReadBufferSize(qint64(maxFrame)*2);
