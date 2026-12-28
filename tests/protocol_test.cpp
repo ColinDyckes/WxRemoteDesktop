@@ -1,6 +1,7 @@
 #include "../common/protocol.hpp"
 #include "../common/diagnostics.hpp"
 #include "../common/client_flow.hpp"
+#include "../common/live_frame_gate.hpp"
 #include <cmath>
 #include <cassert>
 #include "../host/config.hpp"
@@ -63,6 +64,17 @@ int main() {
     assert(std::abs(clipped.u0-float((0-z.x)/z.w))<1e-6f);
     assert(std::abs(clipped.u1-float((1920-z.x)/z.w))<1e-6f);
     assert(std::abs(clipped.v0-.25f)<1e-6f&&std::abs(clipped.v1-.75f)<1e-6f);
+    LatestDecodedOutput pending;
+    assert(!pending.has()&&pending.offer(1)==-1);
+    assert(pending.offer(2)==1&&pending.offer(3)==2);
+    assert(pending.has()&&pending.take()==3&&!pending.has());
+    assert(pending.offer(4)==-1&&pending.take()==4);
+    LiveFrameGate nativeGate;
+    assert(!nativeGate.busy());
+    assert(nativeGate.claim(10)&&nativeGate.busy());
+    assert(!nativeGate.claim(11)&&nativeGate.age(15)==5);
+    nativeGate.complete();assert(!nativeGate.busy()&&nativeGate.claim(16));
+    nativeGate.close();assert(!nativeGate.busy()&&!nativeGate.claim(20));
     PresentationGate gate;
     assert(gate.request(0,false)); // first frame
     assert(!gate.request(1,true)); // even urgent requests cannot interrupt composition

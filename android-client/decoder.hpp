@@ -1,6 +1,8 @@
 #pragma once
 #include "../common/protocol.hpp"
 #include "../common/diagnostics.hpp"
+#include "../common/live_frame_gate.hpp"
+#include <memory>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <android/native_window.h>
@@ -22,6 +24,7 @@ class Decoder {
     std::atomic<bool> stop_{false};
     size_t queuedBytes_=0;
     ANativeWindow* window_=nullptr;
+    std::shared_ptr<wxrd::LiveFrameGate> liveGate_;
     int width_=0,height_=0,fps_=0; bool hevc_=false;
     void fail(const char* why) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -33,6 +36,7 @@ class Decoder {
         int64_t pts=1000; // Nonzero timestamp distinguishes the first real texture from an empty surface.
         std::string failure;
         wxrd::Bytes current;
+        wxrd::LatestDecodedOutput pending;
         while(true){
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -91,8 +95,17 @@ class Decoder {
             while(!stop_){
                 auto id=AMediaCodec_dequeueOutputBuffer(codec,&info,0);
                 if(id>=0){
-                    if(AMediaCodec_releaseOutputBuffer(codec,size_t(id),true)!=AMEDIA_OK){failure="Decoder surface release failed";break;}
                     output.mark();rendered.fetch_add(1,std::memory_order_release);
+                    if(liveGate_){
+                        auto old=pending.offer(id);
+                        if(old>=0){
+                            if(AMediaCodec_releaseOutputBuffer(codec,size_t(old),false)!=AMEDIA_OK){failure="Decoder superseded output release failed";break;}
+                            ++decodedDrops;
+                        }
+                    }else{
+                        if(AMediaCodec_releaseOutputBuffer(codec,size_t(id),true)!=AMEDIA_OK){failure="Decoder surface release failed";break;}
+                        ++surfaceReleases;
+                    }
                 }else if(id==AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED){
                     auto* f=AMediaCodec_getOutputFormat(codec);
                     if(f){
@@ -108,21 +121,29 @@ class Decoder {
                 else{failure="Decoder output failed";break;}
             }
             if(!failure.empty())break;
+            if(!stop_&&pending.has()&&liveGate_&&liveGate_->claim(wxrd::monotonicMs())){
+                auto id=pending.take();
+                if(AMediaCodec_releaseOutputBuffer(codec,size_t(id),true)!=AMEDIA_OK){
+                    liveGate_->complete();failure="Decoder native surface release failed";break;
+                }
+                ++surfaceReleases;
+            }
             if(!current.empty())std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if(codec&&pending.has())AMediaCodec_releaseOutputBuffer(codec,size_t(pending.take()),false);
         if(codec){if(started)AMediaCodec_stop(codec);AMediaCodec_delete(codec);}
         if(!failure.empty())fail(failure.c_str());
     }
     std::string error,codecName_;
 public:
-    std::atomic<uint64_t> rendered{0};
+    std::atomic<uint64_t> rendered{0},decodedDrops{0},surfaceReleases{0};
     wxrd::Stage submitted,output;
     std::atomic<uint64_t> queueRejects{0},inputWaits{0};
     std::atomic<int> decodedW{0},decodedH{0};
     ~Decoder(){stop();}
-    bool start(ANativeWindow* surface,int w,int h,int fps,bool hevc=false) {
+    bool start(ANativeWindow* surface,int w,int h,int fps,bool hevc=false,std::shared_ptr<wxrd::LiveFrameGate> gate={}) {
         stop();if(!surface)return false;
-        window_=surface;ANativeWindow_acquire(window_);width_=w;height_=h;fps_=fps;hevc_=hevc;rendered=0;decodedW=0;decodedH=0;submitted.reset();output.reset();queueRejects=0;inputWaits=0;
+        liveGate_=std::move(gate);decodedDrops=surfaceReleases=0;window_=surface;ANativeWindow_acquire(window_);width_=w;height_=h;fps_=fps;hevc_=hevc;rendered=0;decodedW=0;decodedH=0;submitted.reset();output.reset();queueRejects=0;inputWaits=0;
         {std::lock_guard<std::mutex> lock(mutex_);stop_=false;error.clear();codecName_.clear();queue_.clear();queuedBytes_=0;}
         thread_=std::thread(&Decoder::run,this);return true;
     }
@@ -131,6 +152,7 @@ public:
         requestStop();
         if(thread_.joinable())thread_.join();
         if(window_){ANativeWindow_release(window_);window_=nullptr;}
+        liveGate_.reset();
         std::lock_guard<std::mutex> lock(mutex_);queue_.clear();queuedBytes_=0;
     }
     bool push(wxrd::Bytes data) {

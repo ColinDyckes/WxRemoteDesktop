@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.7 / Windows host 0.1.2 proof of concept
+# Wx Remote Desktop — Android 0.1.8 / Windows host 0.1.2 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -186,3 +186,19 @@ content-uniqueness measurements. Stats also offers Resync video, a deliberate
 reconnect with a fresh decoder/surface and preserved viewport when Refresh does
 not recover. Host, pairing and wire format are unchanged. Physical testing is
 required; this is not a confirmed fix for the stale-picture issue.
+
+## Android 0.1.8 — native Player-derived live renderer (player-pipeline branch)
+The native renderer is selectable in Connect and enabled by default. It adapts
+Wx Player V0.1.35's native EGL shader, detached SurfaceTexture, callback handler
+and independent rendering-thread architecture with permission from the owner.
+The existing MediaCodec worker receives every ordered network access unit;
+only completed decoded output can be superseded. Hold at most one pending codec
+output index plus one released-to-SurfaceTexture frame. The renderer acquires on
+the frame callback and completes the EGL swap before acknowledging the slot.
+Qt sends only latest viewport geometry and never draws native video pixels.
+A non-interactive Android TextureView presents the video; the Qt canvas beneath
+retains all touch, stylus, mouse and keyboard handling. Stats is in the layout,
+not over the native texture. Uncheck the renderer in Connect for legacy Qt
+presentation. No host or transport changes; authentication failure on reconnect
+is a separate outstanding issue. New surface lifecycle, gesture routing and
+4K60/120 performance require physical validation.

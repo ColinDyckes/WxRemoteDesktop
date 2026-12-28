@@ -135,6 +135,80 @@ public class WxActivity extends QtActivity {
         return true;
     }
 
+    // Native EGL renders directly into this Android TextureView, not Qt's GL FBO.
+    // The view never consumes input: the Qt canvas underneath remains the owner.
+    private android.view.TextureView wxVideoView;
+    private volatile android.view.Surface wxVideoOutput;
+    private volatile int wxVideoOutputGeneration;
+    private int wxVideoGeneration;
+
+    public void wxVideoLayout(int generation, int x, int y, int w, int h) {
+        runOnUiThread(() -> {
+            if (generation < wxVideoGeneration || w <= 0 || h <= 0) return;
+            android.widget.FrameLayout root = findViewById(android.R.id.content);
+            if (root == null) return;
+            int[] origin = new int[2]; root.getLocationOnScreen(origin);
+            android.widget.FrameLayout.LayoutParams lp =
+                new android.widget.FrameLayout.LayoutParams(w,h,android.view.Gravity.TOP|android.view.Gravity.LEFT);
+            lp.leftMargin=x-origin[0]; lp.topMargin=y-origin[1];
+            if (wxVideoView == null || generation != wxVideoGeneration) {
+                wxRemoveVideoView();
+                wxVideoGeneration=generation;
+                android.view.TextureView v = new android.view.TextureView(this) {
+                    @Override public boolean dispatchTouchEvent(android.view.MotionEvent e) { return false; }
+                    @Override public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) { return false; }
+                    @Override public boolean dispatchHoverEvent(android.view.MotionEvent e) { return false; }
+                };
+                v.setOpaque(true); v.setFocusable(false); v.setClickable(false);
+                v.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                v.setSurfaceTextureListener(new android.view.TextureView.SurfaceTextureListener() {
+                    @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture t,int sw,int sh) {
+                        if (wxVideoView!=v||wxVideoGeneration!=generation) return;
+                        wxVideoOutput=new android.view.Surface(t);
+                        wxVideoOutputGeneration=generation;
+                    }
+                    @Override public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture t,int sw,int sh) {}
+                    @Override public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture t) {
+                        if (wxVideoView==v) {
+                            android.view.Surface out=wxVideoOutput;
+                            wxVideoOutput=null;wxVideoOutputGeneration=0;
+                            if(out!=null)out.release();
+                        }
+                        return true;
+                    }
+                    @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture t) {}
+                });
+                wxVideoView=v;
+                root.addView(v,lp);
+                if(v.isAvailable()&&wxVideoOutput==null) {
+                    wxVideoOutput=new android.view.Surface(v.getSurfaceTexture());
+                    wxVideoOutputGeneration=generation;
+                }
+            } else wxVideoView.setLayoutParams(lp);
+        });
+    }
+    public android.view.Surface wxVideoSurface(int generation) {
+        android.view.Surface value=wxVideoOutput;
+        return wxVideoOutputGeneration==generation&&value!=null&&value.isValid()?value:null;
+    }
+    public void wxVideoClose(int generation) {
+        runOnUiThread(() -> {
+            if (wxVideoGeneration!=generation) return;
+            wxRemoveVideoView();
+        });
+    }
+    private void wxRemoveVideoView() {
+        android.view.TextureView v=wxVideoView;
+        if(v!=null){
+            wxVideoView=null;
+            android.view.Surface out=wxVideoOutput;
+            wxVideoOutput=null;wxVideoOutputGeneration=0;
+            if(out!=null)out.release();
+            if(v.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup)v.getParent()).removeView(v);
+        }
+    }
+
     private boolean stableKeyboardLayout;
     private int previousSoftInputMode;
     private volatile int keyboardInset;
