@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.4 / Windows host 0.1.2 proof of concept
+# Wx Remote Desktop — Android 0.1.5 / Windows host 0.1.2 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -128,13 +128,16 @@ zoom/pan, reconnection, disconnect/release keys, foreground/background.
 Record decoder FPS, actual screen resolution, GPU utilization, latency and issues.
 
 
-## Diagnostics (host 0.1.2 / Android 0.1.4)
+## Diagnostics (host 0.1.2 / Android 0.1.5)
 Two-finger pinch and simultaneous midpoint pan work in either direct or Pan mode;
 a second finger cancels the pending direct touch/drag, and lifting one finger
 does not send a new remote click. Single finger Pan, stylus, keyboard and mouse
 paths remain as before. Device-specific gesture delivery must be tested.
 The Android **Stats** button shows a toggleable overlay. **Copy Diagnostics**
-copies the latest sample and up to 256 KiB of recent UTC log to the clipboard.
+copies the latest sample and up to 16 KiB of recent UTC log using Android ClipboardManager.
+**Export Diagnostics** saves a ZIP of all retained timestamped logs (including previous
+versions) to Downloads without storage permission. It does not include configuration.
+Install updates over the existing app to preserve logs and saved settings.
 A timestamped log is in the Android app-private logs directory (8 MiB per run cap).
 It records stream/lifecycle and decoder errors, bytes/AU reception, decoder
 submission/output, queue depth, SurfaceTexture timestamp change and Qt
@@ -147,7 +150,14 @@ counts, pipe and parsed AU flow, complete sends/bitrate, slow send duration,
 pending send, input packet count and stage age. Actual DXGI capture FPS separate
 from encoded output cannot be obtained from this subprocess without additional
 capture instrumentation; the display Hz and requested FPS are logged separately.
-The 2-second stall classifications are diagnostic only; no extra automatic
-recovery or encoding changes. Pairing and existing lifecycle recovery are unchanged.
+The 2-second stall classifications remain diagnostic only during ordinary playback.
+When backgrounded, the client releases remote input and disconnects; on return
+it reconnects automatically using saved credentials and preserves zoom/pan.
+It abandons the old SurfaceTexture before joining the decoder and creates a new
+surface for each stream. It polls the texture while decoded output exists, and
+background recovery waits for the first new texture presentation (not merely a
+submitted keyframe); up to three attempts, with bounded connection and video
+watchdogs. Pairing and host encoder behavior are unchanged. Device lifecycle
+timing and diagnostic export still require physical validation.
 The wire protocol is unchanged from host 0.1.1/client 0.1.3, so either can be
 used for isolated testing; both new versions are recommended for correlated logs.

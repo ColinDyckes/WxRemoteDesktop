@@ -27,7 +27,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QDateTime>
-#include <QClipboard>
+#include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QEventPoint>
 #include <QDir>
@@ -92,7 +92,6 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
     ANativeWindow* native_=nullptr;
     std::unique_ptr<QOpenGLShaderProgram> shader_;
     float matrix_[16]{};
-    uint64_t shown_=0;
     bool haveFrame_=false, active_=false, panMode_=false, touchDown_=false, mousePan_=false, tabletPan_=false;
     uint32_t tabletButton_=0;
     QPointF last_, pinchCenter_;
@@ -124,14 +123,35 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
         pan_.setX(qBound(-mx,pan_.x(),mx));pan_.setY(qBound(-my,pan_.y(),my));
     }
     void localDrag(QPointF p){pan_+=p-last_;last_=p;constrain();update();}
-    void cleanup(){
-        redraw_.stop();decoder.stop();active_=false;
-        if(native_){ANativeWindow_release(native_);native_=nullptr;}
-        if(surface_.isValid())surface_.callMethod<void>("release");
+    // Abandon the consumer before joining the producer: a paused SurfaceTexture
+    // cannot drain decoder output and may otherwise block codec teardown.
+    void abandonSurface(){
         if(surfaceTexture_.isValid())surfaceTexture_.callMethod<void>("release");
+        if(surface_.isValid())surface_.callMethod<void>("release");
+        if(native_){ANativeWindow_release(native_);native_=nullptr;}
         surface_=QJniObject();surfaceTexture_=QJniObject();
+    }
+    void stopVideo(){
+        redraw_.stop();active_=false;decoder.requestStop();abandonSurface();decoder.stop();haveFrame_=false;awaitingSwap_=false;
+    }
+    void cleanup(){
+        stopVideo();
         if(texture_&&context()&&QOpenGLContext::currentContext()==context())glDeleteTextures(1,&texture_);
-        texture_=0;shader_.reset();haveFrame_=false;
+        texture_=0;shader_.reset();
+    }
+    bool createSurface(){
+        if(texture_)glDeleteTextures(1,&texture_);
+        glGenTextures(1,&texture_);glBindTexture(GL_TEXTURE_EXTERNAL_OES,texture_);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        surfaceTexture_=QJniObject("android/graphics/SurfaceTexture","(I)V",jint(texture_));
+        if(!surfaceTexture_.isValid())return false;
+        surface_=QJniObject("android/view/Surface","(Landroid/graphics/SurfaceTexture;)V",surfaceTexture_.object<jobject>());
+        if(!surface_.isValid())return false;
+        QJniEnvironment env;native_=ANativeWindow_fromSurface(env.jniEnv(),surface_.object<jobject>());
+        return native_!=nullptr;
     }
 public:
     Decoder decoder;
@@ -150,14 +170,16 @@ public:
     }
     ~VideoView() override {if(context())makeCurrent();cleanup();if(context())doneCurrent();}
     bool begin(int w,int h,int fps,bool hevc,bool reset=true){
-        if(!native_||!shader_||!shader_->isLinked())return false;
-        srcW_=w;srcH_=h;shown_=0;haveFrame_=false;textureUpdates.reset();presented.reset();paints.reset();unchangedTexture=0;lastTextureTimestamp_=-1;awaitingSwap_=false;if(reset)resetView();
+        if(!context()||!isValid()||!shader_||!shader_->isLinked())return false;
+        stopVideo();makeCurrent();bool ready=QOpenGLContext::currentContext()==context()&&createSurface();doneCurrent();
+        if(!ready){abandonSurface();return false;}
+        srcW_=w;srcH_=h;haveFrame_=false;textureUpdates.reset();presented.reset();paints.reset();unchangedTexture=0;lastTextureTimestamp_=-1;awaitingSwap_=false;if(reset)resetView();
         surfaceTexture_.callMethod<void>("setDefaultBufferSize","(II)V",w,h);
         active_=decoder.start(native_,w,h,fps,hevc);
         if(active_)redraw_.start();
         return active_;
     }
-    void end(){release();active_=false;redraw_.stop();decoder.stop();haveFrame_=false;update();}
+    void end(){release();stopVideo();update();}
     void release(){cancelPress();emitPacket(Release);touchDown_=mousePan_=tabletPan_=false;tabletButton_=0;pinchDistance_=0;pinchSequence_=false;}
     void panMode(bool b){release();panMode_=b;setFocus();}
     void zoomStep(bool in){zoomAt(in?1.25:0.8,QPointF(width()/2.0,height()/2.0));setFocus();}
@@ -171,16 +193,6 @@ protected:
             if(active_&&surfaceError)surfaceError("Graphics context changed; reconnect");
             makeCurrent();cleanup();doneCurrent();
         },Qt::DirectConnection);
-        glGenTextures(1,&texture_);glBindTexture(GL_TEXTURE_EXTERNAL_OES,texture_);
-        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-        surfaceTexture_=QJniObject("android/graphics/SurfaceTexture","(I)V",jint(texture_));
-        if(!surfaceTexture_.isValid()){if(surfaceError)surfaceError("Cannot create SurfaceTexture");return;}
-        surface_=QJniObject("android/view/Surface","(Landroid/graphics/SurfaceTexture;)V",surfaceTexture_.object<jobject>());
-        if(!surface_.isValid()){if(surfaceError)surfaceError("Cannot create decoder surface");return;}
-        QJniEnvironment env;native_=ANativeWindow_fromSurface(env.jniEnv(),surface_.object<jobject>());
         shader_=std::make_unique<QOpenGLShaderProgram>();
         bool ok=shader_->addShaderFromSourceCode(QOpenGLShader::Vertex,
             "attribute vec2 position; attribute vec2 uv; uniform mat4 texMatrix; varying vec2 tc; void main(){gl_Position=vec4(position,0.,1.); tc=(texMatrix*vec4(uv,0.,1.)).xy;}");
@@ -193,16 +205,16 @@ protected:
         glClearColor(0.025f,0.035f,0.05f,1);glClear(GL_COLOR_BUFFER_BIT);
         if(!active_||!shader_||!shader_->isLinked())return;
         auto r=decoder.rendered.load(std::memory_order_acquire);
-        if(r!=shown_){
+        if(r){
             surfaceTexture_.callMethod<void>("updateTexImage");
             QJniEnvironment env;
-            auto arr=env->NewFloatArray(16);
-            if(arr){surfaceTexture_.callMethod<void>("getTransformMatrix","([F)V",arr);
-                env->GetFloatArrayRegion(arr,0,16,matrix_);env->DeleteLocalRef(arr);}
             auto stamp=surfaceTexture_.callMethod<jlong>("getTimestamp","()J");
-            if(stamp!=lastTextureTimestamp_){lastTextureTimestamp_=stamp;textureUpdates.mark();awaitingSwap_=true;}
-            else ++unchangedTexture;
-            shown_=r;haveFrame_=true;
+            if(stamp>0&&stamp!=lastTextureTimestamp_){
+                auto arr=env->NewFloatArray(16);
+                if(arr){surfaceTexture_.callMethod<void>("getTransformMatrix","([F)V",arr);
+                    env->GetFloatArrayRegion(arr,0,16,matrix_);env->DeleteLocalRef(arr);}
+                lastTextureTimestamp_=stamp;textureUpdates.mark();awaitingSwap_=true;haveFrame_=true;
+            }else ++unchangedTexture;
         }
         if(!haveFrame_)return;
         auto v=viewport();
@@ -320,8 +332,8 @@ class RemoteWindow : public WxWidgets::AppWindow {
     QString host_;
     QByteArray savedToken_;
     int port_=int(port);
-    bool allowHevc_=true,hevc_=false,background_=false,resume_=false,waitingForKey_=false;
-    Bytes vps_,sps_,pps_;
+    bool allowHevc_=true,hevc_=false,background_=false,resume_=false,recovering_=false;
+    int recoveryAttempts_=0; QTimer recoveryTimer_;
     QString settingsPath(){return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)+"/WxRemoteDesktop.json";}
     QString cryptPairing(const char* method,const QString& value){
         auto j=QJniObject::fromString(value);return QJniObject::callStaticObjectMethod(
@@ -336,14 +348,14 @@ class RemoteWindow : public WxWidgets::AppWindow {
         auto data=QJsonDocument(QJsonObject{{"hostAddress",host_},{"port",port_},{"protectedToken",protectedToken},{"allowHevc",allowHevc_}}).toJson();
         return f.write(data)==data.size()&&f.commit();}
     void startConnection(){if(phase_!=Idle||background_||savedToken_.size()!=64)return;token_=savedToken_;
-        resetDiagnosticCounters();writeLog("Connection requested");phase_=Nonce;connect_->setEnabled(false);disconnect_->setEnabled(true);incoming_.clear();status("Connecting…");socket_.connectToHost(host_,uint16_t(port_));}
+        resetDiagnosticCounters();writeLog(recovering_?"Recovery connection requested":"Connection requested");phase_=Nonce;connect_->setEnabled(false);disconnect_->setEnabled(true);incoming_.clear();status("Connecting…");socket_.connectToHost(host_,uint16_t(port_));}
 
     QTimer timer_;
     int fps_=0,w_=0,h_=0;
     uint64_t lastFrames_=0;
     Stage rxBytes_,rxFrames_,inputPackets_,backgroundDrops_;
     QFile log_;QString logPath_,lastSummary_;
-    QLabel* diagText_=nullptr;QWidget* diagPanel_=nullptr;
+    QLabel* diagText_=nullptr;QWidget* diagPanel_=nullptr; QWidget* diagActions_=nullptr; QLabel* diagResult_=nullptr; QPushButton *copy_=nullptr,*export_=nullptr; QTimer diagTimer_;
     int64_t sessionStart_=0,decodeStart_=0,previousSample_=0;
     uint64_t prevBytes_=0,prevRx_=0,prevSubmitted_=0,prevDecoded_=0,prevTexture_=0,prevPresented_=0;
     void writeLog(const QString& line){
@@ -354,12 +366,28 @@ class RemoteWindow : public WxWidgets::AppWindow {
     void openLog(){
         auto dir=QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));dir.mkpath("logs");dir.cd("logs");
         logPath_=dir.filePath("WxRemoteDesktop_"+QDateTime::currentDateTimeUtc().toString("yyyyMMdd_HHmmss_zzz")+".log");
-        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.4 started");
+        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.5 started");
     }
-    void copyDiagnostics(){
-        QString report=lastSummary_;log_.flush();QFile f(logPath_);
-        if(f.open(QIODevice::ReadOnly)){if(f.size()>256*1024){f.seek(f.size()-256*1024);f.readLine();}report+="\n\nRecent diagnostic log (UTC):\n"+QString::fromUtf8(f.readAll());}
-        QApplication::clipboard()->setText(report);status("Diagnostics copied");
+    void diagnosticAction(bool exportFiles){
+        log_.flush();sampleDiagnostics();
+        auto activity=QNativeInterface::QAndroidApplication::context();
+        QString value;
+        if(exportFiles)value=QFileInfo(logPath_).absolutePath();
+        else{
+            value=lastSummary_;QFile f(logPath_);
+            if(f.open(QIODevice::ReadOnly)){if(f.size()>16*1024){f.seek(f.size()-16*1024);f.readLine();}
+                value+="\n\nRecent diagnostic log (UTC):\n"+QString::fromUtf8(f.readAll());}
+        }
+        auto j=QJniObject::fromString(value);
+        bool started=activity.callMethod<jboolean>(exportFiles?"wxExportDiagnostics":"wxCopyDiagnostics","(Ljava/lang/String;)Z",j.object<jstring>());
+        if(!started){diagResult_->setText("Diagnostic action could not start");return;}
+        copy_->setEnabled(false);export_->setEnabled(false);diagResult_->setText(exportFiles?"Exporting logs…":"Copying…");diagTimer_.start();
+    }
+    void pollDiagnosticAction(){
+        auto activity=QNativeInterface::QAndroidApplication::context();
+        auto result=activity.callObjectMethod("wxDiagnosticResult","()Ljava/lang/String;").toString();
+        if(result.isEmpty())return;
+        diagTimer_.stop();copy_->setEnabled(true);export_->setEnabled(true);diagResult_->setText(result);writeLog(result);
     }
     static QString ageText(int64_t n){return n<0?QString("—"):QString::number(n)+"ms";}
     void resetDiagnosticCounters(){
@@ -371,9 +399,9 @@ class RemoteWindow : public WxWidgets::AppWindow {
         auto now=monotonicMs();auto& d=view_->decoder;auto queue=d.queueDepth();
         auto bytes=rxBytes_.count.load(),rx=rxFrames_.count.load(),submitted=d.submitted.count.load(),decoded=d.output.count.load(),texture=view_->textureUpdates.count.load(),present=view_->presented.count.load();
         auto rate=[&](uint64_t n,uint64_t old){return double(n>=old?n-old:n)*1000.0/double(std::max<int64_t>(1,now-previousSample_));};
-        auto state=phase_==Idle?"idle":phase_==Nonce?"pairing":phase_==Header?"waiting for header":background_?"background":waitingForKey_?"waiting for keyframe":
+        auto state=phase_==Idle?"idle":phase_==Nonce?"pairing":phase_==Header?"waiting for header":background_?"background":
             clientStall(now-decodeStart_,rxBytes_.age(now),rxFrames_.age(now),d.submitted.age(now),d.output.age(now),view_->textureUpdates.age(now),view_->presented.age(now));
-        lastSummary_=QString("Wx Remote Desktop 0.1.4 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
+        lastSummary_=QString("Wx Remote Desktop 0.1.5 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
             .arg(state).arg(w_).arg(h_).arg(fps_).arg(hevc_?"HEVC":"AVC").arg(d.codecName())
             .arg(rate(rx,prevRx_),0,'f',1).arg(rate(bytes,prevBytes_)*8/1000000.0,0,'f',2)
             .arg(rate(submitted,prevSubmitted_),0,'f',1).arg(rate(decoded,prevDecoded_),0,'f',1)
@@ -392,10 +420,22 @@ class RemoteWindow : public WxWidgets::AppWindow {
 
     void status(QString s){status_->setText(s);}
     void finish(QString why){
-        if(phase_!=Idle)sampleDiagnostics();writeLog("Disconnect: "+why);phase_=Idle;view_->end();socket_.abort();incoming_.clear();waitingForKey_=false;vps_.clear();sps_.clear();pps_.clear();token_.fill(0);token_.clear();
+        if(phase_!=Idle)sampleDiagnostics();writeLog("Disconnect: "+why);phase_=Idle;socket_.abort();writeLog("Stopping video decoder and abandoning surface");view_->end();writeLog("Video decoder stopped");incoming_.clear();token_.fill(0);token_.clear();
         connect_->setEnabled(true);disconnect_->setEnabled(false);status(why);
     }
-    void decoderFailure(QString why){writeLog("Decoder failure: "+why+" "+view_->decoder.errorText());if(hevc_&&allowHevc_){allowHevc_=false;saveSettings();finish("H.265 failed; retrying H.264");QTimer::singleShot(500,this,[this]{startConnection();});}else finish(why);}
+    void scheduleRecovery(QString why){
+        if(phase_!=Idle){view_->release();socket_.flush();finish(why);}
+        if(background_){resume_=true;return;}
+        if(!recovering_||recoveryAttempts_>=3){recovering_=false;resume_=false;disconnect_->setEnabled(false);status(why);return;}
+        status("Reconnecting after background…");disconnect_->setEnabled(true);recoveryTimer_.start(500);
+    }
+    void connectionFailure(QString why){if(recovering_)scheduleRecovery(why);else finish(why);}
+    void decoderFailure(QString why){
+        writeLog("Decoder failure: "+why+" "+view_->decoder.errorText());
+        if(hevc_&&allowHevc_){allowHevc_=false;saveSettings();finish("H.265 failed; retrying H.264");
+            if(recovering_)scheduleRecovery("H.265 failed");else QTimer::singleShot(500,this,[this]{startConnection();});}
+        else connectionFailure(why);
+    }
     void consume(){
         auto chunk=socket_.readAll();if(phase_==Frames&&!chunk.isEmpty())rxBytes_.mark(uint64_t(chunk.size()));incoming_+=chunk;
         if(incoming_.size()>qsizetype(maxFrame)*2){finish("Receive buffer exceeded");return;}
@@ -416,7 +456,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
                 if((m!=magic&&m!=hevcMagic)||w<2||w>4096||h<2||h>2160||w%2||h%2||f<15||f>120){finish("Invalid stream header");return;}
                 incoming_.remove(0,16);if(!incoming_.isEmpty())rxBytes_.mark(uint64_t(incoming_.size()));
                 hevc_=m==hevcMagic;
-                if(!view_->begin(int(w),int(h),int(f),hevc_)){finish("GPU surface not ready");return;}
+                if(!view_->begin(int(w),int(h),int(f),hevc_,!recovering_)){connectionFailure("GPU surface not ready");return;}
                 w_=int(w);h_=int(h);fps_=int(f);lastFrames_=0;decodeStart_=monotonicMs();writeLog(QString("Stream header: %1x%2 %3 fps %4").arg(w_).arg(h_).arg(fps_).arg(hevc_?"HEVC":"AVC"));phase_=Frames;view_->setFocus();status("Waiting for first video frame...");
             }else if(phase_==Frames){
                 if(incoming_.size()<4)return;
@@ -425,21 +465,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
                 if(incoming_.size()<qsizetype(4+len))return;
                 const auto p=reinterpret_cast<const uint8_t*>(incoming_.constData())+4;
                 Bytes data(p,p+len);incoming_.remove(0,4+len);rxFrames_.mark();
-                bool key=false;
-                for(const auto& n:nals(data,hevc_)){
-                    auto save=[&](Bytes& target){target.assign(data.begin()+n.start,data.begin()+n.end);};
-                    if(hevc_&&n.type==32)save(vps_);
-                    if(n.type==(hevc_?33:7))save(sps_);
-                    if(n.type==(hevc_?34:8))save(pps_);
-                    if(hevc_?(n.type>=16&&n.type<=21):n.type==5)key=true;
-                }
                 if(background_){backgroundDrops_.mark();continue;}
-                if(waitingForKey_){
-                    if(!key||sps_.empty()||pps_.empty()||(hevc_&&vps_.empty()))continue;
-                    if(!view_->begin(w_,h_,fps_,hevc_,false))continue;
-                    Bytes restart=vps_;restart.insert(restart.end(),sps_.begin(),sps_.end());restart.insert(restart.end(),pps_.begin(),pps_.end());restart.insert(restart.end(),data.begin(),data.end());data=std::move(restart);
-                    waitingForKey_=false;lastFrames_=0;decodeStart_=monotonicMs();writeLog("Decoder resumed on keyframe");view_->setFocus();
-                }
                 if(!view_->decoder.push(std::move(data))){decoderFailure("Decoder backlog or failure — lower host bitrate/frame rate and reconnect");return;}
             }else return;
         }
@@ -466,7 +492,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         });
     }
 public:
-    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.4",10000,Body::OwnScrollBars){
+    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.5",10000,Body::OwnScrollBars){
         content->setContentsMargins(0,0,0,0);content->setSpacing(0);
         view_=new VideoView;content->addWidget(view_,1);status_=new QLabel("Start the Windows host, then Connect.");
         status_->setMargin(5);content->addWidget(status_);
@@ -476,12 +502,17 @@ public:
         auto* stats=make("Stats");stats->setCheckable(true);
         diagPanel_=new QWidget(view_);diagPanel_->setObjectName("diagnosticPanel");diagPanel_->setStyleSheet("#diagnosticPanel { background-color: rgba(12,20,31,220); border: 1px solid #8baad0; border-radius: 5px; } QLabel { color: white; background: transparent; }");
         auto* layout=new QVBoxLayout(diagPanel_);layout->setContentsMargins(8,5,8,5);diagText_=new QLabel("Waiting for diagnostics");diagText_->setWordWrap(true);diagText_->setMaximumWidth(740);
-        layout->addWidget(diagText_);auto* copy=new QPushButton("Copy Diagnostics");copy->setFocusPolicy(Qt::NoFocus);layout->addWidget(copy);
-        diagPanel_->move(5,5);diagPanel_->hide();connect(stats,&QPushButton::toggled,this,[this](bool on){diagPanel_->setVisible(on);if(on){sampleDiagnostics();diagPanel_->adjustSize();diagPanel_->raise();}});
-        connect(copy,&QPushButton::clicked,this,[this]{copyDiagnostics();});
+        layout->addWidget(diagText_);diagActions_=new QWidget;auto* actions=new QHBoxLayout(diagActions_);actions->setContentsMargins(5,0,5,0);
+        copy_=new QPushButton("Copy Diagnostics");export_=new QPushButton("Export Diagnostics");diagResult_=new QLabel;diagResult_->setWordWrap(true);
+        for(auto* button:{copy_,export_}){button->setFocusPolicy(Qt::NoFocus);actions->addWidget(button);}
+        actions->addWidget(diagResult_,1);content->addWidget(diagActions_);diagActions_->hide();
+        diagTimer_.setInterval(200);connect(&diagTimer_,&QTimer::timeout,this,[this]{pollDiagnosticAction();});
+        diagPanel_->move(5,5);diagPanel_->hide();connect(stats,&QPushButton::toggled,this,[this](bool on){diagPanel_->setVisible(on);diagActions_->setVisible(on);if(on){sampleDiagnostics();diagPanel_->adjustSize();diagPanel_->raise();}});
+        connect(copy_,&QPushButton::clicked,this,[this]{diagnosticAction(false);});
+        connect(export_,&QPushButton::clicked,this,[this]{diagnosticAction(true);});
         openLog();resetDiagnosticCounters();loadSettings();
-        connect(connect_,&QPushButton::clicked,this,[this]{connectDialog();});
-        connect(disconnect_,&QPushButton::clicked,this,[this]{resume_=false;view_->release();socket_.flush();finish("Disconnected");});
+        connect(connect_,&QPushButton::clicked,this,[this]{recovering_=resume_=false;recoveryTimer_.stop();connectDialog();});
+        connect(disconnect_,&QPushButton::clicked,this,[this]{resume_=recovering_=false;recoveryTimer_.stop();view_->release();socket_.flush();finish("Disconnected");});
         connect(keyboard,&QPushButton::clicked,view_,&VideoView::showKeyboard);
         connect(mode,&QPushButton::toggled,view_,&VideoView::panMode);
         connect(minus,&QPushButton::clicked,this,[this]{view_->zoomStep(false);});
@@ -489,33 +520,48 @@ public:
         connect(fit,&QPushButton::clicked,this,[this]{view_->resetView();});
         connect(&socket_,&QTcpSocket::connected,this,[this]{socket_.setSocketOption(QAbstractSocket::LowDelayOption,1);status("Receiving pairing challenge…");});
         connect(&socket_,&QTcpSocket::readyRead,this,[this]{consume();});
-        connect(&socket_,&QTcpSocket::disconnected,this,[this]{if(phase_!=Idle){if(background_||waitingForKey_)resume_=true;finish("Host disconnected or denied connection");}});
-        connect(&socket_,&QTcpSocket::errorOccurred,this,[this](auto){if(phase_!=Idle){if(background_||waitingForKey_)resume_=true;finish(socket_.errorString());}});
-        view_->surfaceError=[this](QString s){writeLog("Surface: "+s);QTimer::singleShot(0,this,[this,s]{if(phase_!=Idle){if(background_||QGuiApplication::applicationState()!=Qt::ApplicationActive){waitingForKey_=true;status("Graphics paused");}else finish(s);}});};
+        connect(&socket_,&QTcpSocket::disconnected,this,[this]{if(phase_!=Idle)connectionFailure("Host disconnected or denied connection");});
+        connect(&socket_,&QTcpSocket::errorOccurred,this,[this](auto){if(phase_!=Idle)connectionFailure(socket_.errorString());});
+        view_->surfaceError=[this](QString s){writeLog("Surface: "+s);auto session=sessionStart_;QTimer::singleShot(0,this,[this,s,session]{if(phase_!=Idle&&session==sessionStart_){if(background_||QGuiApplication::applicationState()!=Qt::ApplicationActive){resume_=true;finish("Graphics paused");}else if(s.startsWith("Graphics context changed")){if(!recovering_){recovering_=true;recoveryAttempts_=0;}scheduleRecovery(s);}else connectionFailure(s);}});};
         view_->send=[this](const Packet& p){
             if(phase_!=Frames)return;
             if(socket_.bytesToWrite()>65536){QTimer::singleShot(0,this,[this]{finish("Input connection stalled");});return;}
             if(socket_.write(reinterpret_cast<const char*>(p.data()),p.size())==qint64(p.size()))inputPackets_.mark();
         };
+        recoveryTimer_.setSingleShot(true);
+        connect(&recoveryTimer_,&QTimer::timeout,this,[this]{
+            if(!recovering_||background_||phase_!=Idle)return;
+            ++recoveryAttempts_;startConnection();
+        });
         connect(qApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState s){
             writeLog(QString("Application state %1").arg(int(s)));
-            if(s==Qt::ApplicationHidden||s==Qt::ApplicationSuspended){background_=true;
-                if(phase_==Frames){waitingForKey_=true;view_->release();socket_.flush();view_->end();status("Video paused — session retained");}
-                else if(phase_!=Idle){resume_=true;finish("Connection paused");}}
-            else if(s==Qt::ApplicationActive){background_=false;if(resume_){resume_=false;QTimer::singleShot(350,this,[this]{startConnection();});}
-                else if(waitingForKey_){status("Resuming at next keyframe…");QTimer::singleShot(2500,this,[this]{if(waitingForKey_&&!background_){finish("Reconnecting after video pause");startConnection();}});}}
-            else view_->release();
+            if(s==Qt::ApplicationHidden||s==Qt::ApplicationSuspended){
+                if(background_)return;
+                background_=true;resume_=resume_||recovering_||phase_!=Idle;recoveryTimer_.stop();recovering_=false;
+                if(phase_!=Idle){view_->release();socket_.flush();finish("Video paused — will reconnect");}
+            }else if(s==Qt::ApplicationActive){
+                background_=false;
+                if(resume_){resume_=false;recovering_=true;recoveryAttempts_=0;status("Resuming connection…");disconnect_->setEnabled(true);recoveryTimer_.start(350);}
+            }else view_->release();
         });
         connect(&timer_,&QTimer::timeout,this,[this]{
             sampleDiagnostics();
-            if(phase_!=Frames||background_||waitingForKey_)return;
+            if(background_)return;
+            if(recovering_&&phase_!=Idle){
+                auto now=monotonicMs();
+                if(phase_==Frames&&view_->presented.count.load()>0){recovering_=false;writeLog("Background recovery: first frame presented");}
+                else if((phase_==Frames&&now-decodeStart_>5000)||(phase_!=Frames&&now-sessionStart_>12000)){
+                    scheduleRecovery("Background recovery timed out before presentation");return;
+                }
+            }
+            if(phase_!=Frames)return;
             auto error=view_->decoder.errorText();if(!error.isEmpty()){decoderFailure(error);return;}
             uint64_t count=view_->decoder.rendered.load();
             status(QString("%1 × %2 | host %3 fps | decoded %4 fps | %5").arg(w_).arg(h_).arg(fps_).arg(count-lastFrames_).arg(hevc_?"H.265":"H.264"));
             lastFrames_=count;
         });timer_.start(1000);
     }
-    ~RemoteWindow() override {writeLog("Application exit");phase_=Idle;view_->end();socket_.abort();}
+    ~RemoteWindow() override {writeLog("Application exit");phase_=Idle;socket_.abort();view_->end();}
 };
 int main(int argc,char** argv){
     WxWidgets::configureAndroidInput();

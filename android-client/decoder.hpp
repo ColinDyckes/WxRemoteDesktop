@@ -19,7 +19,7 @@ class Decoder {
     std::condition_variable wake_;
     std::deque<wxrd::Bytes> queue_;
     std::thread thread_;
-    bool stop_=false;
+    std::atomic<bool> stop_{false};
     size_t queuedBytes_=0;
     ANativeWindow* window_=nullptr;
     int width_=0,height_=0,fps_=0; bool hevc_=false;
@@ -30,7 +30,7 @@ class Decoder {
     void run() {
         AMediaCodec* codec=nullptr;
         bool configured=false, started=false;
-        int64_t pts=0;
+        int64_t pts=1000; // Nonzero timestamp distinguishes the first real texture from an empty surface.
         std::string failure;
         wxrd::Bytes current;
         while(true){
@@ -88,7 +88,7 @@ class Decoder {
                 }else if(id!=AMEDIACODEC_INFO_TRY_AGAIN_LATER){failure="Decoder dequeue input failed";break;}else ++inputWaits;
             }
             AMediaCodecBufferInfo info{};
-            for(;;){
+            while(!stop_){
                 auto id=AMediaCodec_dequeueOutputBuffer(codec,&info,0);
                 if(id>=0){
                     if(AMediaCodec_releaseOutputBuffer(codec,size_t(id),true)!=AMEDIA_OK){failure="Decoder surface release failed";break;}
@@ -126,8 +126,9 @@ public:
         {std::lock_guard<std::mutex> lock(mutex_);stop_=false;error.clear();codecName_.clear();queue_.clear();queuedBytes_=0;}
         thread_=std::thread(&Decoder::run,this);return true;
     }
+    void requestStop(){std::lock_guard<std::mutex> lock(mutex_);stop_=true;wake_.notify_all();}
     void stop(){
-        {std::lock_guard<std::mutex> lock(mutex_);stop_=true;wake_.notify_all();}
+        requestStop();
         if(thread_.joinable())thread_.join();
         if(window_){ANativeWindow_release(window_);window_=nullptr;}
         std::lock_guard<std::mutex> lock(mutex_);queue_.clear();queuedBytes_=0;
