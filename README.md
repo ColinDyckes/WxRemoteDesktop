@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.5 / Windows host 0.1.2 proof of concept
+# Wx Remote Desktop — Android 0.1.6 / Windows host 0.1.2 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -128,7 +128,7 @@ zoom/pan, reconnection, disconnect/release keys, foreground/background.
 Record decoder FPS, actual screen resolution, GPU utilization, latency and issues.
 
 
-## Diagnostics (host 0.1.2 / Android 0.1.5)
+## Diagnostics (host 0.1.2 / Android 0.1.6)
 Two-finger pinch and simultaneous midpoint pan work in either direct or Pan mode;
 a second finger cancels the pending direct touch/drag, and lifting one finger
 does not send a new remote click. Single finger Pan, stylus, keyboard and mouse
@@ -161,3 +161,16 @@ watchdogs. Pairing and host encoder behavior are unchanged. Device lifecycle
 timing and diagnostic export still require physical validation.
 The wire protocol is unchanged from host 0.1.1/client 0.1.3, so either can be
 used for isolated testing; both new versions are recommended for correlated logs.
+
+## Android 0.1.6 gesture and receive diagnostics
+The Refresh button redraws the complete canvas and window without changing zoom,
+pan, pairing, or decoder. Touch/pan completion requests the same refresh; logs
+record gesture begin/end, focus loss, Fit/Refresh, paint and swap. Stats provides
+a Two finger checkbox (default on) for A/B testing; when off, multi-touch is
+ignored without generating remote clicks. The video redraw poll is independent
+of gesture state; the display quad is clipped with source UVs preserved. Receive
+parsing yields after four access units, defers at eight queued AUs for up to 300 ms,
+and recovers by reconnecting (never discarding arbitrary inter-frames). Recovery
+is limited to three overload incidents per minute. No change to Windows host,
+wire format, target encoding or codec selection. Actual Android compositor
+behavior and gesture regression require device validation.

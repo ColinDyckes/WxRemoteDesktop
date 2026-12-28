@@ -1,0 +1,38 @@
+#pragma once
+#include "protocol.hpp"
+#include <algorithm>
+#include <cstdint>
+
+namespace wxrd {
+// Clip the quad in screen coordinates, keeping the original source UV mapping.
+struct VideoQuad {
+    float left,bottom,right,top,u0,v0,u1,v1;
+    static VideoQuad clipped(const Viewport& v,double w,double h){
+        const double x0=std::clamp(v.x,0.0,w),x1=std::clamp(v.x+v.w,0.0,w);
+        const double y0=std::clamp(v.y,0.0,h),y1=std::clamp(v.y+v.h,0.0,h);
+        return {float(2*x0/w-1),float(1-2*y1/h),float(2*x1/w-1),float(1-2*y0/h),
+                float((x0-v.x)/v.w),float(1-(y1-v.y)/v.h),float((x1-v.x)/v.w),float(1-(y0-v.y)/v.h)};
+    }
+};
+struct ReceivePacing {
+    static constexpr unsigned batch=4;
+    static constexpr size_t highWater=8;
+    int64_t blockedSince=-1;
+    enum Decision { Feed, Defer, Restart };
+    Decision inspect(size_t depth,int64_t now){
+        if(depth<highWater){blockedSince=-1;return Feed;}
+        if(blockedSince<0)blockedSince=now;
+        return now-blockedSince>=300?Restart:Defer;
+    }
+    void reset(){blockedSince=-1;}
+};
+struct RecoveryBudget {
+    int64_t windowStart=-1;
+    unsigned count=0;
+    bool allow(int64_t now){
+        if(windowStart<0||now-windowStart>=60000){windowStart=now;count=0;}
+        if(count>=3)return false;
+        ++count;return true;
+    }
+};
+}

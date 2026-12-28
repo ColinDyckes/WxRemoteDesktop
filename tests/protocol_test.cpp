@@ -1,5 +1,6 @@
 #include "../common/protocol.hpp"
 #include "../common/diagnostics.hpp"
+#include "../common/client_flow.hpp"
 #include <cmath>
 #include <cassert>
 #include "../host/config.hpp"
@@ -54,6 +55,22 @@ int main() {
     assert(std::string(clientStall(3000,5,5,5,5,3000,3000))=="SurfaceTexture stalled");
     assert(std::string(clientStall(3000,5,5,5,5,5,3000))=="presentation stalled");
     assert(std::string(clientStall(3000,5,5,5,5,5,5))=="flowing");
+    auto fitQuad=VideoQuad::clipped(v,1920,1200);
+    assert(fitQuad.left==-1&&fitQuad.right==1&&std::abs(fitQuad.top-.9f)<1e-6f);
+    assert(fitQuad.u0==0&&fitQuad.u1==1&&fitQuad.v0==0&&fitQuad.v1==1);
+    auto clipped=VideoQuad::clipped(z,1920,1080);
+    assert(clipped.left==-1&&clipped.right==1&&clipped.top==1&&clipped.bottom==-1);
+    assert(std::abs(clipped.u0-float((0-z.x)/z.w))<1e-6f);
+    assert(std::abs(clipped.u1-float((1920-z.x)/z.w))<1e-6f);
+    assert(std::abs(clipped.v0-.25f)<1e-6f&&std::abs(clipped.v1-.75f)<1e-6f);
+    ReceivePacing pacing;assert(pacing.inspect(0,0)==ReceivePacing::Feed);
+    assert(pacing.inspect(8,10)==ReceivePacing::Defer);
+    assert(pacing.inspect(8,309)==ReceivePacing::Defer);
+    assert(pacing.inspect(8,310)==ReceivePacing::Restart);
+    assert(pacing.inspect(7,311)==ReceivePacing::Feed);
+    assert(pacing.inspect(8,312)==ReceivePacing::Defer);
+    RecoveryBudget budget;assert(budget.allow(0)&&budget.allow(1)&&budget.allow(2));
+    assert(!budget.allow(59999)&&budget.allow(60000));
     uint64_t vnum=0;assert(progressNumber("dup_frames= 42","dup_frames",vnum)&&vnum==42);
     assert(!progressNumber("dup_frames=N/A","dup_frames",vnum));
     assert(!progressNumber("dup_frames=-1","dup_frames",vnum));
