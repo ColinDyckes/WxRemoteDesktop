@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.9 / Windows host 0.1.3 proof of concept
+# Wx Remote Desktop — Android 0.1.10 / Windows host 0.1.3 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -223,3 +223,14 @@ counters even if the GUI is frozen. Export Diagnostics includes watchdog logs.
 The existing two renderer choices remain. Physical stability and cursor alignment
 are still to be tested. Later host work: enumerate available AVC/HEVC encoder
 options with hardware probes, including NVIDIA HEVC.
+
+## Android V0.1.10 — video canvas alignment and UI recovery
+
+Native overlay placement uses physical-pixel coordinates relative to the top-level
+Qt widget, anchored to the matching Android Qt native view (root fallback) and
+translated into Android FrameLayout margins, not mixed global/screen origins.
+Geometry diagnostics report selected anchor, requested and measured bounds.
+The application-active transition and resumed GUI heartbeat reassert Qt repaint,
+release stale gesture state and refresh the native viewport without reconnecting
+or resetting zoom. Network, decoder, native renderer and Windows host unchanged.
+Physical alignment and focus recovery are not yet verified.

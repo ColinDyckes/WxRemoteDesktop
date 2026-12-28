@@ -100,6 +100,8 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
     bool nativeMode_=true;
     int nativeGeneration_=0;
     QRect nativeLayout_;
+    QSize nativeWindowSize_;
+    QString nativeGeometryLog_;
     int64_t nativeLayoutRetry_=0;
     std::unique_ptr<NativeLiveRenderer> liveRenderer_;
     bool haveFrame_=false, active_=false, panMode_=false, touchDown_=false, mousePan_=false, tabletPan_=false;
@@ -193,19 +195,24 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
     }
     bool updateNativeLayout(){
         if(!nativeMode_||!nativeGeneration_)return false;
-        const auto p=mapToGlobal(QPoint(0,0));const auto ratio=devicePixelRatioF();
-        QRect r(qRound(p.x()*ratio),qRound(p.y()*ratio),qMax(1,qRound(width()*ratio)),qMax(1,qRound(height()*ratio)));
-        if(r==nativeLayout_)return false;
-        nativeLayout_=r;
+        // Qt global and Android screen origins are not interchangeable (insets).
+        // One Qt-window-local rectangle, rounded by edges in physical pixels.
+        auto* top=window();const auto p=mapTo(top,QPoint(0,0));const auto ratio=devicePixelRatioF();
+        int l=qRound(p.x()*ratio),t=qRound(p.y()*ratio);
+        QRect r(l,t,qMax(1,qRound((p.x()+width())*ratio)-l),qMax(1,qRound((p.y()+height())*ratio)-t));
+        QSize windowSize(qRound(top->width()*ratio),qRound(top->height()*ratio));
+        if(r==nativeLayout_&&windowSize==nativeWindowSize_)return false;
+        nativeLayout_=r;nativeWindowSize_=windowSize;
         QJniObject activity=QNativeInterface::QAndroidApplication::context();
-        activity.callMethod<void>("wxVideoLayout","(IIIII)V",jint(nativeGeneration_),jint(r.x()),jint(r.y()),jint(r.width()),jint(r.height()));
+        activity.callMethod<void>("wxVideoLayout","(IIIIIII)V",jint(nativeGeneration_),jint(r.x()),jint(r.y()),
+            jint(r.width()),jint(r.height()),jint(windowSize.width()),jint(windowSize.height()));
         return true;
     }
     void closeNativeOutput(){
         if(!nativeGeneration_)return;
         QJniObject activity=QNativeInterface::QAndroidApplication::context();
         activity.callMethod<void>("wxVideoClose","(I)V",jint(nativeGeneration_));
-        nativeGeneration_=0;nativeLayout_=QRect();nativeLayoutRetry_=0;
+        nativeGeneration_=0;nativeLayout_=QRect();nativeWindowSize_=QSize();nativeGeometryLog_.clear();nativeLayoutRetry_=0;
     }
     void cleanup(){
         stopVideo();
@@ -305,6 +312,18 @@ public:
     void setTwoFinger(bool enabled){
         twoFingerEnabled_=enabled;pinchDistance_=0;pairA_=pairB_=-1;
         finishLocalGesture("Two finger setting changed");trace(enabled?"Two finger enabled":"Two finger disabled");
+    }
+    void restoreUi(const QString& reason){
+        // Do not touch compressed data, decoder lifecycle or zoom/pan.
+        nativeLayout_=QRect();nativeWindowSize_=QSize();nativeLayoutRetry_=0;
+        refreshCanvas(reason);update();
+    }
+    QString nativeGeometry(){
+        if(!nativeMode_||!nativeGeneration_)return {};
+        QJniObject activity=QNativeInterface::QAndroidApplication::context();
+        auto text=activity.callObjectMethod("wxVideoGeometry","(I)Ljava/lang/String;",jint(nativeGeneration_)).toString();
+        if(text!=nativeGeometryLog_&&!text.isEmpty()){nativeGeometryLog_=text;if(eventLog)eventLog("Video geometry: "+text);}
+        return text;
     }
     void resetView(){zoom_=1;pan_=QPointF();refreshCanvas("Fit");}
     void showKeyboard(){setFocus(Qt::OtherFocusReason);QGuiApplication::inputMethod()->show();}
@@ -471,6 +490,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
     std::atomic<unsigned> pendingInputs_{0};
     Stage guiBeat_;
     QTimer guiHeartbeat_;
+    int64_t lastUiRecovery_=-1000;
     std::thread watchdog_;
     std::atomic<bool> watchdogStop_{false};
     enum Phase {Idle,Nonce,Header,Frames} phase_=Idle;
@@ -554,7 +574,13 @@ class RemoteWindow : public WxWidgets::AppWindow {
     }
     void startWatchdog(){
         guiBeat_.mark();guiHeartbeat_.setInterval(100);
-        connect(&guiHeartbeat_,&QTimer::timeout,this,[this]{guiBeat_.mark();});guiHeartbeat_.start();
+        connect(&guiHeartbeat_,&QTimer::timeout,this,[this]{
+            auto gap=guiBeat_.age(monotonicMs());guiBeat_.mark();
+            if(gap>=500&&phase_==Frames){
+                writeLog(QString("GUI heartbeat resumed after %1 ms").arg(qlonglong(gap)));
+                restoreUiAfterFocus("Heartbeat recovery");
+            }
+        });guiHeartbeat_.start();
         auto path=logPath_;path.chop(4);path+="_watchdog.log";
         auto* decoder=&view_->decoder;auto* texture=&view_->textureUpdates;auto* present=&view_->presented;
         watchdog_=std::thread([this,path,decoder,texture,present]{
@@ -577,7 +603,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
     void openLog(){
         auto dir=QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));dir.mkpath("logs");dir.cd("logs");
         logPath_=dir.filePath("WxRemoteDesktop_"+QDateTime::currentDateTimeUtc().toString("yyyyMMdd_HHmmss_zzz")+".log");
-        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.9 started");
+        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.10 started");
     }
     void diagnosticAction(bool exportFiles){
         log_.flush();sampleDiagnostics();
@@ -612,7 +638,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         auto rate=[&](uint64_t n,uint64_t old){return double(n>=old?n-old:n)*1000.0/double(std::max<int64_t>(1,now-previousSample_));};
         auto state=phase_==Idle?"idle":phase_==Nonce?"pairing":phase_==Header?"waiting for header":background_?"background":
             clientStall(now-decodeStart_,networkStats_.bytes.age(now),networkStats_.frames.age(now),d.submitted.age(now),d.output.age(now),view_->textureUpdates.age(now),view_->presented.age(now));
-        lastSummary_=QString("Wx Remote Desktop 0.1.9 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
+        lastSummary_=QString("Wx Remote Desktop 0.1.10 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
             .arg(state).arg(w_).arg(h_).arg(fps_).arg(hevc_?"HEVC":"AVC").arg(d.codecName())
             .arg(rate(rx,prevRx_),0,'f',1).arg(rate(bytes,prevBytes_)*8/1000000.0,0,'f',2)
             .arg(rate(submitted,prevSubmitted_),0,'f',1).arg(rate(decoded,prevDecoded_),0,'f',1)
@@ -624,6 +650,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
             .arg(qulonglong(present)).arg(qulonglong(networkStats_.inputs.count.load())).arg(qulonglong(backgroundDrops_.count.load()))
             .arg(qulonglong(view_->unchangedTexture.load())).arg(qulonglong(view_->paints.count.load())).arg(view_->zoomFactor(),0,'f',2);
         lastSummary_+="\n"+view_->presentationStats();
+        auto geometry=view_->nativeGeometry();if(!geometry.isEmpty())lastSummary_+="\n"+geometry;
         lastSummary_+=QString("\nGUI heartbeat age %1 | network heartbeat age %2 | input pending %3")
             .arg(ageText(guiBeat_.age(now))).arg(ageText(networkStats_.workerBeat.age(now))).arg(pendingInputs_.load());
         previousSample_=now;prevBytes_=bytes;prevRx_=rx;prevSubmitted_=submitted;prevDecoded_=decoded;prevTexture_=texture;prevPresented_=present;
@@ -632,6 +659,24 @@ class RemoteWindow : public WxWidgets::AppWindow {
         if(diagPanel_->isVisible())diagText_->setText(lastSummary_);
     }
 
+    void restoreUiAfterFocus(QString reason){
+        if(phase_!=Frames||background_||QGuiApplication::applicationState()!=Qt::ApplicationActive||layers->currentWidget()!=home)return;
+        auto now=monotonicMs();if(now-lastUiRecovery_<250)return;lastUiRecovery_=now;
+        const auto id=generation_;writeLog("UI recovery: "+reason);
+        view_->release(); // clear stale touch, drag and key/button states on host
+        auto repaintUi=[this,id,reason]{
+            if(!current(id)||phase_!=Frames||background_||QGuiApplication::applicationState()!=Qt::ApplicationActive||layers->currentWidget()!=home)return;
+            view_->restoreUi(reason);
+            home->update();status_->update();
+            if(auto* bar=home->findChild<QWidget*>("commandBar")){
+                bar->update();for(auto* button:bar->findChildren<QPushButton*>())button->update();
+            }
+            if(!QApplication::focusWidget()||QApplication::focusWidget()->window()!=this)
+                view_->setFocus(Qt::OtherFocusReason);
+            update();
+        };
+        QTimer::singleShot(0,this,repaintUi);QTimer::singleShot(200,this,repaintUi);
+    }
     void status(QString s){status_->setText(s);}
     void finish(QString why){
         if(phase_!=Idle)sampleDiagnostics();writeLog("Disconnect: "+why);
@@ -682,7 +727,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         });
     }
 public:
-    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.9",10000,Body::OwnScrollBars){
+    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.10",10000,Body::OwnScrollBars){
         content->setContentsMargins(0,0,0,0);content->setSpacing(0);
         view_=new VideoView;content->addWidget(view_,1);status_=new QLabel("Start the Windows host, then Connect.");
         status_->setMargin(5);content->addWidget(status_);
@@ -742,6 +787,7 @@ public:
             }else if(s==Qt::ApplicationActive){
                 background_=false;
                 if(resume_){resume_=false;recovering_=true;recoveryAttempts_=0;status("Resuming connection…");disconnect_->setEnabled(true);recoveryTimer_.start(350);}
+                else restoreUiAfterFocus("Application active");
             }else view_->release();
         });
         connect(&timer_,&QTimer::timeout,this,[this]{

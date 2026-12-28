@@ -141,16 +141,53 @@ public class WxActivity extends QtActivity {
     private volatile android.view.Surface wxVideoOutput;
     private volatile int wxVideoOutputGeneration;
     private int wxVideoGeneration;
+    private int wxVideoClosedGeneration;
+    private volatile String wxVideoGeometryText = "";
+    private String wxVideoRequestedGeometry = "";
+    private int wxVideoExpectedX, wxVideoExpectedY;
+    // Find the displayed Qt window that has the top-level QWidget's actual size.
+    // Prefer QtWindow, then QtSurface, then QtLayout; never confuse a small child
+    // with the full window. Root-relative placement is the explicit fallback.
+    private android.view.View wxFindQtAnchor(android.view.View v, int w, int h) {
+        if (v == wxVideoView || v.getVisibility() != android.view.View.VISIBLE) return null;
+        android.view.View best = null;
+        int rank = CanvasPlacement.qtViewRank(v.getClass().getName());
+        if (rank > 0 && CanvasPlacement.matches(v.getWidth(), v.getHeight(), w, h)) best=v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group=(android.view.ViewGroup)v;
+            for(int i=0;i<group.getChildCount();i++){
+                android.view.View child=wxFindQtAnchor(group.getChildAt(i),w,h);
+                if(child!=null && (best==null || CanvasPlacement.qtViewRank(child.getClass().getName())
+                    > CanvasPlacement.qtViewRank(best.getClass().getName()))) best=child;
+            }
+        }
+        return best;
+    }
+    private void wxRecordVideoGeometry(android.view.View v){
+        if(v!=wxVideoView)return;
+        int[] actual=new int[2];v.getLocationOnScreen(actual);
+        wxVideoGeometryText=wxVideoRequestedGeometry+" actual="+actual[0]+","+actual[1]+
+            " "+v.getWidth()+"x"+v.getHeight()+" delta="+(actual[0]-wxVideoExpectedX)+","+(actual[1]-wxVideoExpectedY);
+    }
+    public String wxVideoGeometry(int generation){
+        return wxVideoOutputGeneration==generation?wxVideoGeometryText:"";
+    }
 
-    public void wxVideoLayout(int generation, int x, int y, int w, int h) {
+    public void wxVideoLayout(int generation, int x, int y, int w, int h, int windowW, int windowH) {
         runOnUiThread(() -> {
-            if (generation < wxVideoGeneration || w <= 0 || h <= 0) return;
+            if (generation <= wxVideoClosedGeneration || generation < wxVideoGeneration || w <= 0 || h <= 0) return;
             android.widget.FrameLayout root = findViewById(android.R.id.content);
             if (root == null) return;
-            int[] origin = new int[2]; root.getLocationOnScreen(origin);
+            android.view.View anchor=wxFindQtAnchor(root,windowW,windowH);
+            boolean matched=anchor!=null;
+            if(anchor==null)anchor=root;
+            int[] origin=new int[2], anchorOrigin=new int[2];
+            root.getLocationOnScreen(origin);anchor.getLocationOnScreen(anchorOrigin);
+            int[] margins=CanvasPlacement.margins(x,y,anchorOrigin[0],anchorOrigin[1],origin[0],origin[1],
+                root.getPaddingLeft(),root.getPaddingTop());
             android.widget.FrameLayout.LayoutParams lp =
                 new android.widget.FrameLayout.LayoutParams(w,h,android.view.Gravity.TOP|android.view.Gravity.LEFT);
-            lp.leftMargin=x-origin[0]; lp.topMargin=y-origin[1];
+            lp.leftMargin=margins[0];lp.topMargin=margins[1];
             if (wxVideoView == null || generation != wxVideoGeneration) {
                 wxRemoveVideoView();
                 wxVideoGeneration=generation;
@@ -178,13 +215,31 @@ public class WxActivity extends QtActivity {
                     }
                     @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture t) {}
                 });
+                v.setFocusableInTouchMode(false);
+                v.addOnLayoutChangeListener((view,l,t,r,b,ol,ot,or,ob)->wxRecordVideoGeometry(view));
                 wxVideoView=v;
                 root.addView(v,lp);
                 if(v.isAvailable()&&wxVideoOutput==null) {
                     wxVideoOutput=new android.view.Surface(v.getSurfaceTexture());
                     wxVideoOutputGeneration=generation;
                 }
-            } else wxVideoView.setLayoutParams(lp);
+            } else {
+                android.view.ViewGroup.LayoutParams existing=wxVideoView.getLayoutParams();
+                if(!(existing instanceof android.widget.FrameLayout.LayoutParams)
+                    || existing.width!=w || existing.height!=h
+                    || ((android.widget.FrameLayout.LayoutParams)existing).leftMargin!=lp.leftMargin
+                    || ((android.widget.FrameLayout.LayoutParams)existing).topMargin!=lp.topMargin)
+                    wxVideoView.setLayoutParams(lp);
+                if(wxVideoView.hasFocus())wxVideoView.clearFocus();
+                wxVideoView.invalidate();
+            }
+            wxVideoExpectedX=anchorOrigin[0]+x;wxVideoExpectedY=anchorOrigin[1]+y;
+            wxVideoRequestedGeometry="anchor="+anchor.getClass().getSimpleName()+
+                (matched?" matched":" root fallback")+" anchorSize="+anchor.getWidth()+"x"+anchor.getHeight()+
+                " window="+windowW+"x"+windowH+" root="+origin[0]+","+origin[1]+
+                " canvas="+x+","+y+" "+w+"x"+h+" expected="+wxVideoExpectedX+","+wxVideoExpectedY;
+            final android.view.TextureView video=wxVideoView;
+            video.post(()->wxRecordVideoGeometry(video));
         });
     }
     public android.view.Surface wxVideoSurface(int generation) {
@@ -193,12 +248,14 @@ public class WxActivity extends QtActivity {
     }
     public void wxVideoClose(int generation) {
         runOnUiThread(() -> {
+            wxVideoClosedGeneration=Math.max(wxVideoClosedGeneration,generation);
             if (wxVideoGeneration!=generation) return;
             wxRemoveVideoView();
         });
     }
     private void wxRemoveVideoView() {
         android.view.TextureView v=wxVideoView;
+        wxVideoGeometryText="";
         if(v!=null){
             wxVideoView=null;
             android.view.Surface out=wxVideoOutput;
