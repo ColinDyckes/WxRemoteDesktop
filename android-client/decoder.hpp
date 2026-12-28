@@ -23,6 +23,7 @@ class Decoder {
     std::thread thread_;
     std::atomic<bool> stop_{false};
     size_t queuedBytes_=0;
+    uint64_t generation_=0;
     ANativeWindow* window_=nullptr;
     std::shared_ptr<wxrd::LiveFrameGate> liveGate_;
     int width_=0,height_=0,fps_=0; bool hevc_=false;
@@ -141,13 +142,13 @@ public:
     std::atomic<uint64_t> queueRejects{0},inputWaits{0};
     std::atomic<int> decodedW{0},decodedH{0};
     ~Decoder(){stop();}
-    bool start(ANativeWindow* surface,int w,int h,int fps,bool hevc=false,std::shared_ptr<wxrd::LiveFrameGate> gate={}) {
+    bool start(ANativeWindow* surface,int w,int h,int fps,bool hevc=false,std::shared_ptr<wxrd::LiveFrameGate> gate={},uint64_t generation=0) {
         stop();if(!surface)return false;
         liveGate_=std::move(gate);decodedDrops=surfaceReleases=0;window_=surface;ANativeWindow_acquire(window_);width_=w;height_=h;fps_=fps;hevc_=hevc;rendered=0;decodedW=0;decodedH=0;submitted.reset();output.reset();queueRejects=0;inputWaits=0;
-        {std::lock_guard<std::mutex> lock(mutex_);stop_=false;error.clear();codecName_.clear();queue_.clear();queuedBytes_=0;}
+        {std::lock_guard<std::mutex> lock(mutex_);stop_=false;generation_=generation;error.clear();codecName_.clear();queue_.clear();queuedBytes_=0;}
         thread_=std::thread(&Decoder::run,this);return true;
     }
-    void requestStop(){std::lock_guard<std::mutex> lock(mutex_);stop_=true;wake_.notify_all();}
+    void requestStop(){std::lock_guard<std::mutex> lock(mutex_);stop_=true;generation_=0;wake_.notify_all();}
     void stop(){
         requestStop();
         if(thread_.joinable())thread_.join();
@@ -155,9 +156,9 @@ public:
         liveGate_.reset();
         std::lock_guard<std::mutex> lock(mutex_);queue_.clear();queuedBytes_=0;
     }
-    bool push(wxrd::Bytes data) {
+    bool push(wxrd::Bytes data,uint64_t generation=0) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if(stop_||queue_.size()>=12||queuedBytes_+data.size()>32u*1024u*1024u){++queueRejects;return false;}
+        if(stop_||generation!=generation_||queue_.size()>=12||queuedBytes_+data.size()>32u*1024u*1024u){++queueRejects;return false;}
         queuedBytes_+=data.size();queue_.push_back(std::move(data));wake_.notify_one();return true;
     }
         QString codecName(){std::lock_guard<std::mutex> lock(mutex_);return QString::fromStdString(codecName_);}

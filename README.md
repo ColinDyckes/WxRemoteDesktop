@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.8 / Windows host 0.1.3 proof of concept
+# Wx Remote Desktop — Android 0.1.9 / Windows host 0.1.3 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -210,3 +210,16 @@ not over the native texture. Uncheck the renderer in Connect for legacy Qt
 presentation. No host or transport changes; authentication failure on reconnect
 is a separate outstanding issue. New surface lifecycle, gesture routing and
 4K60/120 performance require physical validation.
+
+## Android 0.1.9 — dedicated network worker
+
+Host 0.1.3 remains unchanged. The Android client uses a dedicated QThread for
+TCP reception, challenge/caps, bounded access-unit framing and input writes.
+Ordered compressed access units go directly to the decoder queue; GUI negotiates
+the native output surface once per session and owns only UI and viewport controls.
+Worker and decoder use session generations to reject old input and frames.
+A separate watchdog logs GUI and network heartbeat ages plus RX/decode/present
+counters even if the GUI is frozen. Export Diagnostics includes watchdog logs.
+The existing two renderer choices remain. Physical stability and cursor alignment
+are still to be tested. Later host work: enumerate available AVC/HEVC encoder
+options with hardware probes, including NVIDIA HEVC.

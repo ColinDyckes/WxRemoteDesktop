@@ -88,7 +88,7 @@ public class WxActivity extends QtActivity {
             ContentResolver resolver = getContentResolver();
             try {
                 File[] logs = new File(directory).listFiles(f -> f.isFile()
-                    && f.getName().matches("WxRemoteDesktop_[0-9]{8}_[0-9]{6}_[0-9]{3}\\.log"));
+                    && f.getName().matches("WxRemoteDesktop_[0-9]{8}_[0-9]{6}_[0-9]{3}(_watchdog)?\\.log"));
                 if (logs == null || logs.length == 0) throw new java.io.IOException("No logs found");
                 java.util.Arrays.sort(logs, java.util.Comparator.comparing(File::getName));
                 String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss_SSS", java.util.Locale.ROOT)
