@@ -32,7 +32,7 @@ inline int integer(const Values& v,const std::wstring& k,int lo,int hi){
 inline std::wstring serialize(const Values& v){
     std::wstring r=L"{\n";bool first=true;
     for(const auto& kv:v){if(!first)r+=L",\n";first=false;r+=L"  "+quote(kv.first)+L": ";
-        r+=(kv.first==L"port"||kv.first==L"fps"||kv.first==L"bitrateMbps")?kv.second:quote(kv.second);}
+        r+=(kv.first==L"port"||(kv.first==L"fps"&&kv.second!=L"auto")||kv.first==L"bitrateMbps")?kv.second:quote(kv.second);}
     return r+L"\n}\n";
 }
 }

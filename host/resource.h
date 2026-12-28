@@ -6,3 +6,5 @@
 #define IDC_RATE 1005
 #define IDC_ENCODER 1006
 #define IDC_TOKEN 1007
+
+#define IDC_MONITOR 1008

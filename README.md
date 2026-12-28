@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.8 / Windows host 0.1.2 proof of concept
+# Wx Remote Desktop — Android 0.1.8 / Windows host 0.1.3 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -27,10 +27,18 @@ Replace the IP and FFmpeg path. Use the PC's actual local LAN or VPN IPv4 addres
 Windows firewall: allow TCP 48990 only on the explicitly trusted private network.
 No external port forwarding. Exit with Ctrl+C; the encoder is in a kill-on-close job.
 Set the display to 3840x2160 and 100% scaling if that is the intended test.
-The POC requires exactly one active display (DXGI output 0) to prevent inaccurate
-input routing; uses the actual desktop resolution (no scaling).
-Select fps 15–120 and bitrate 5–150 Mbps. 60fps/80Mbps is the initial target,
-not measured performance. Start with 30fps/40Mbps to isolate GPU/decoder issues.
+The host supports selecting one active landscape display up to 4096x2160 (even
+dimensions), without changing the Windows display arrangement. The dialog shows
+Windows GDI display numbers, monitor names, current resolution and refresh, and
+persists the selected display. The actual DXGI adapter/output pair is used for
+capture and the absolute input coordinates use the Windows virtual desktop.
+`--list-monitors` lists the mapping; `--monitor 2` selects GDI Display 2 using
+saved settings. The display numbering should be confirmed by name and resolution.
+Choose FPS `auto` or 15–120 and bitrate 5–150 Mbps. Effective integer FPS is
+capped at the current selected display refresh (fractional refresh rounds down),
+rechecked at connection; a change to the selected geometry or refresh ends the
+session safely. Start with 30fps/50Mbps to isolate GPU/decoder issues.
+Existing numeric FPS settings and pairing tokens are retained.
 Encoder choices:
 - h264_nvenc ( NVIDIA; D3D11 capture directly to encoder)
 - h264_qsv (Intel; first version downloads/converts then encodes)
@@ -43,7 +51,7 @@ to %LOCALAPPDATA%\WxRemoteDesktop\WxRemoteDesktopHost.json. The random 64-hex-di
 token is retained using Windows DPAPI; copy it from the dialog or console.
 Android stores connection settings in app-private JSON with the token encrypted
 using Android Keystore. No YES prompt: a correct HMAC accepts the client.
-The revised host and client must be upgraded together.
+Host 0.1.3 requires no Android upgrade from 0.1.8; wire protocol unchanged.
 
 Choose auto to probe real capture/encoding output, preferring compatible hardware
 HEVC, then hardware AVC, then libx264. Explicit h264_qsv retains the proven
