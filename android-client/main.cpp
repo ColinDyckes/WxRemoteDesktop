@@ -195,13 +195,13 @@ class VideoView : public QOpenGLWidget, protected QOpenGLFunctions {
         QRect r(qRound(p.x()*ratio),qRound(p.y()*ratio),qMax(1,qRound(width()*ratio)),qMax(1,qRound(height()*ratio)));
         if(r==nativeLayout_)return false;
         nativeLayout_=r;
-        auto activity=QNativeInterface::QAndroidApplication::context();
+        QJniObject activity=QNativeInterface::QAndroidApplication::context();
         activity.callMethod<void>("wxVideoLayout","(IIIII)V",jint(nativeGeneration_),jint(r.x()),jint(r.y()),jint(r.width()),jint(r.height()));
         return true;
     }
     void closeNativeOutput(){
         if(!nativeGeneration_)return;
-        auto activity=QNativeInterface::QAndroidApplication::context();
+        QJniObject activity=QNativeInterface::QAndroidApplication::context();
         activity.callMethod<void>("wxVideoClose","(I)V",jint(nativeGeneration_));
         nativeGeneration_=0;nativeLayout_=QRect();nativeLayoutRetry_=0;
     }
@@ -236,7 +236,7 @@ public:
     bool outputReady(){
         if(!nativeMode_)return true;
         updateNativeLayout();
-        auto activity=QNativeInterface::QAndroidApplication::context();
+        QJniObject activity=QNativeInterface::QAndroidApplication::context();
         auto surface=activity.callObjectMethod("wxVideoSurface","(I)Landroid/view/Surface;",jint(nativeGeneration_));
         return surface.isValid();
     }
@@ -272,7 +272,7 @@ public:
         stopVideo(false);
         srcW_=w;srcH_=h;haveFrame_=false;textureUpdates.reset();presented.reset();paints.reset();unchangedTexture=0;lastTextureTimestamp_=-1;awaitingSwap_=false;lastRequestedOutput_=0;pollUntil_=lastPoll_=0;presentationGate_.reset();viewportDirty_=true;urgentPaint_=false;skippedTextures_=0;ptsStepNs_=int64_t(1000000/fps)*1000;if(reset){zoom_=1;pan_=QPointF();}
         if(nativeMode_){
-            auto activity=QNativeInterface::QAndroidApplication::context();
+            QJniObject activity=QNativeInterface::QAndroidApplication::context();
             auto surface=activity.callObjectMethod("wxVideoSurface","(I)Landroid/view/Surface;",jint(nativeGeneration_));
             liveRenderer_=std::make_unique<NativeLiveRenderer>(textureUpdates,presented,paints);
             if(!liveRenderer_->start(surface,w,h,VideoQuad::clipped(viewport(),qMax(1,width()),qMax(1,height())))){
