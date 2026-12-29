@@ -37,7 +37,7 @@ jobs:
           name: avc-fixture
       - name: Build combined solution Release
         run: msbuild WxRemoteDesktop.sln /m /p:Configuration=Release /p:Platform=x64
-      - name: Test host and Windows decoder
+      - name: Test host, Windows decoder and triple-buffer presentation
         run: |
           .\build-vs\x64\Release\WxHostDisplayTests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -51,8 +51,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: WxRemoteDesktop-Windows-native-win64
-          path: |
-            build-vs/x64/Release/WxRemoteDesktopHost.exe
-            build-vs/x64/Release/WxRemoteDesktopClient.exe
+          name: WxRemoteDesktop-Windows-Client-0.1.1-win64
+          path: build-vs/x64/Release/WxRemoteDesktopClient.exe
           if-no-files-found: error

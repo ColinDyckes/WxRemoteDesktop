@@ -1,4 +1,4 @@
-# Wx Remote Desktop Windows native client V0.1.0
+# Wx Remote Desktop Windows native client V0.1.1
 Experimental native Win32 C++17 client, no Qt/.NET/MFC or third-party DLLs.
 Use Windows 10/11 with Media Foundation (N editions require Media Feature Pack).
 Visual Studio 2026 (v145) or VS 2022 (v143), Desktop development with C++, Windows SDK.
@@ -18,8 +18,12 @@ The existing protocol is NOT encrypted and does NOT authenticate the server.
 Do not expose it to the Internet.
 
 First-pass decoder advertises only AVC; native Microsoft synchronous H.264 decoder,
-CPU NV12-to-BGRA conversion and GDI StretchDIBits presentation. This is an initial
-compatibility baseline, not an optimized 4K60 implementation. BT.709 limited-range
+CPU NV12-to-BGRA conversion. V0.1.1 presents completed frames through a Direct3D 11
+flip-discard swap chain with three buffers, non-blocking frame-latency gate and
+VSync. Parent window clips its child video canvas. If Direct3D fails, GDI composes
+off-screen and performs one final blit; no black clear of the visible canvas.
+Status identifies the actual GPU/WARP/GDI renderer. Decoder and protocol are unchanged.
+This is not yet an optimized 4K60 decoder. BT.709 limited-range
 conversion assumed. Ordered AUs are never intentionally dropped after stream start;
 latest completed decoded frame replaces older decoded frame in a bounded mailbox.
 No HEVC, zoom/pan, clipboard, full-screen mode, stored credentials or automatic

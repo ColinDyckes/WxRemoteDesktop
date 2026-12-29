@@ -48,7 +48,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalDependencies>ole32.lib;mfplat.lib;mf.lib;mfuuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>user32.lib;gdi32.lib;ole32.lib;mfplat.lib;mf.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
@@ -64,16 +64,18 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalDependencies>ole32.lib;mfplat.lib;mf.lib;mfuuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>user32.lib;gdi32.lib;ole32.lib;mfplat.lib;mf.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\video\windows\decoder_test.cpp" />
     <ClCompile Include="..\video\windows\avc_decoder.cpp" />
+    <ClCompile Include="..\video\windows\presenter.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\video\windows\avc_decoder.hpp" />
+    <ClInclude Include="..\video\windows\presenter.hpp" />
     <ClInclude Include="..\video\frame.hpp" />
     <ClInclude Include="..\common\protocol.hpp" />
   </ItemGroup>

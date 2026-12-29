@@ -7,9 +7,11 @@
   <ItemGroup>
     <ClCompile Include="main.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="..\video\windows\avc_decoder.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="..\video\windows\presenter.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\video\windows\avc_decoder.hpp"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="..\video\windows\presenter.hpp"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="..\video\frame.hpp"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="..\common\protocol.hpp"><Filter>Header Files</Filter></ClInclude>
   </ItemGroup>

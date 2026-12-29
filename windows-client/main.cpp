@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include "../common/protocol.hpp"
 #include "../video/windows/avc_decoder.hpp"
+#include "../video/windows/presenter.hpp"
 
 namespace {
 using namespace wxrd;
@@ -172,6 +173,54 @@ public:
 Session session;
 HWND ipEdit,portEdit,tokenEdit,connectButton,disconnectButton,statusLabel,canvas;
 std::shared_ptr<const Frame> displayed;
+std::unique_ptr<video::Presenter> presenter;
+bool gdiFallback=false,presentPending=false;
+std::wstring rendererStatus=L"GDI buffered / waiting for video";
+class BufferedPaint {
+    HDC memory_=nullptr;
+    HBITMAP bitmap_=nullptr;
+    HGDIOBJ original_=nullptr;
+    int width_=0,height_=0;
+public:
+    ~BufferedPaint(){reset();}
+    void reset(){
+        if(memory_&&original_)SelectObject(memory_,original_);
+        if(bitmap_)DeleteObject(bitmap_);
+        if(memory_)DeleteDC(memory_);
+        memory_=nullptr;bitmap_=nullptr;original_=nullptr;width_=height_=0;
+    }
+    bool draw(HDC dc,const RECT& r,const std::shared_ptr<const Frame>& frame){
+        const int width=r.right,height=r.bottom;
+        if(width<=0||height<=0)return true;
+        if(!memory_||width!=width_||height!=height_){
+            reset();memory_=CreateCompatibleDC(dc);
+            if(!memory_)return false;
+            bitmap_=CreateCompatibleBitmap(dc,width,height);
+            if(!bitmap_){reset();return false;}
+            original_=SelectObject(memory_,bitmap_);
+            if(!original_||original_==HGDI_ERROR){original_=nullptr;reset();return false;}
+            width_=width;height_=height;
+        }
+        if(!FillRect(memory_,&r,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH))))return false;
+        if(frame){
+            auto v=Viewport::fit(width,height,frame->width,frame->height);
+            BITMAPINFO bmi{};bmi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth=LONG(frame->width);bmi.bmiHeader.biHeight=-LONG(frame->height);
+            bmi.bmiHeader.biPlanes=1;bmi.bmiHeader.biBitCount=32;bmi.bmiHeader.biCompression=BI_RGB;
+            SetStretchBltMode(memory_,COLORONCOLOR);
+            int result=StretchDIBits(memory_,int(v.x),int(v.y),int(v.w),int(v.h),0,0,int(frame->width),int(frame->height),
+                frame->bgra.data(),&bmi,DIB_RGB_COLORS,SRCCOPY);
+            if(result==GDI_ERROR||result==0)return false;
+        }
+        // Only finished off-screen composition is copied to the visible canvas.
+        return BitBlt(dc,0,0,width,height,memory_,0,0,SRCCOPY)!=FALSE;
+    }
+};
+BufferedPaint bufferedPaint;
+void useFallback(const std::wstring& reason){
+    presenter.reset();gdiFallback=true;rendererStatus=L"GDI buffered fallback: "+reason;
+    OutputDebugStringW((rendererStatus+L"\n").c_str());
+}
 unsigned buttons=0;
 constexpr int Connect=101,Disconnect=102;
 std::wstring readText(HWND h) {
@@ -190,17 +239,20 @@ bool moveRemote(HWND h,int x,int y,bool clamp=false) {
 LRESULT CALLBACK canvasProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     switch(m) {
     case WM_ERASEBKGND:return 1;
+    case WM_SIZE:InvalidateRect(h,nullptr,FALSE);return 0;
+    case WM_DESTROY:presenter.reset();bufferedPaint.reset();return 0;
     case WM_PAINT:{
         PAINTSTRUCT ps{};HDC dc=BeginPaint(h,&ps);RECT r{};GetClientRect(h,&r);
-        FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        if(displayed&&r.right>0&&r.bottom>0) {
-            auto v=Viewport::fit(r.right,r.bottom,displayed->width,displayed->height);
-            BITMAPINFO bmi{};bmi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth=LONG(displayed->width);bmi.bmiHeader.biHeight=-LONG(displayed->height);
-            bmi.bmiHeader.biPlanes=1;bmi.bmiHeader.biBitCount=32;bmi.bmiHeader.biCompression=BI_RGB;
-            SetStretchBltMode(dc,COLORONCOLOR);
-            StretchDIBits(dc,int(v.x),int(v.y),int(v.w),int(v.h),0,0,int(displayed->width),int(displayed->height),displayed->bgra.data(),&bmi,DIB_RGB_COLORS,SRCCOPY);
+        if(displayed&&!presenter&&!gdiFallback){
+            try{presenter=std::make_unique<video::Presenter>(h);rendererStatus=presenter->backend();bufferedPaint.reset();}
+            catch(const std::exception& e){std::string a=e.what();useFallback(std::wstring(a.begin(),a.end()));}
         }
+        if(presenter){
+            auto result=presenter->render(displayed);
+            presentPending=result==video::Presenter::Result::Deferred;
+            if(result==video::Presenter::Result::Failed)useFallback(presenter->error());
+        }
+        if(!presenter)presentPending=!bufferedPaint.draw(dc,r,displayed);
         EndPaint(h,&ps);return 0;}
     case WM_MOUSEMOVE:moveRemote(h,GET_X_LPARAM(l),GET_Y_LPARAM(l),buttons!=0);return 0;
     case WM_LBUTTONDOWN:case WM_RBUTTONDOWN:case WM_MBUTTONDOWN:{
@@ -237,7 +289,7 @@ void doConnect(HWND h) {
         std::string token;for(auto c:secret)token.push_back(char(towlower(c)));
         SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));
         SetWindowTextW(tokenEdit,L"");
-        displayed.reset();session.start(readText(ipEdit),static_cast<unsigned short>(port),std::move(token));
+        displayed.reset();InvalidateRect(canvas,nullptr,FALSE);session.start(readText(ipEdit),static_cast<unsigned short>(port),std::move(token));
         SetFocus(canvas);
     }catch(const std::exception& e){std::string a=e.what();std::wstring message(a.begin(),a.end());MessageBoxW(h,message.c_str(),L"Connect",MB_OK|MB_ICONERROR);}
 }
@@ -254,7 +306,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l) {
         connectButton=control(h,L"BUTTON",L"Connect",BS_PUSHBUTTON|WS_TABSTOP,613,8,90,24,Connect);
         disconnectButton=control(h,L"BUTTON",L"Disconnect",BS_PUSHBUTTON|WS_TABSTOP,713,8,100,24,Disconnect);
         statusLabel=control(h,L"STATIC",L"Trusted LAN / encrypted private VPN only. Enter the host IP and token.",SS_LEFT,10,40,800,22);
-        canvas=control(h,L"WxRDVideo",L"",WS_TABSTOP,0,65,800,500);
+        canvas=control(h,L"WxRDVideo",L"",WS_TABSTOP|WS_CLIPSIBLINGS,0,65,800,500);
         SetTimer(h,1,16,nullptr);return 0;
     case WM_GETMINMAXINFO:{
         auto* mm=reinterpret_cast<MINMAXINFO*>(l);mm->ptMinTrackSize.x=850;mm->ptMinTrackSize.y=280;return 0;}
@@ -266,7 +318,8 @@ LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l) {
         return 0;
     case WM_TIMER:{
         auto f=session.frame();if(f!=displayed){displayed=std::move(f);InvalidateRect(canvas,nullptr,FALSE);}
-        auto s=session.status();if(!s.empty()&&s!=readText(statusLabel))SetWindowTextW(statusLabel,s.c_str());
+        else if(presentPending)InvalidateRect(canvas,nullptr,FALSE);
+        auto s=session.status();if(!s.empty()){s+=L" | "+rendererStatus;if(s!=readText(statusLabel))SetWindowTextW(statusLabel,s.c_str());}
         EnableWindow(connectButton,!session.active());EnableWindow(disconnectButton,session.active());return 0;}
     case WM_ACTIVATE:if(LOWORD(w)==WA_INACTIVE)releaseInput();return 0;
     case WM_DESTROY:KillTimer(h,1);releaseInput();session.close();PostQuitMessage(0);return 0;
@@ -280,7 +333,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     WNDCLASSW vc{};vc.hInstance=instance;vc.lpfnWndProc=canvasProc;vc.lpszClassName=L"WxRDVideo";vc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     WNDCLASSW wc{};wc.hInstance=instance;wc.lpfnWndProc=windowProc;wc.lpszClassName=L"WxRDClient";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_BTNFACE+1);
     if(!RegisterClassW(&vc)||!RegisterClassW(&wc)){WSACleanup();return 2;}
-    HWND h=CreateWindowW(wc.lpszClassName,L"Wx Remote Desktop — Windows Client 0.1.0",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,1100,750,nullptr,nullptr,instance,nullptr);
+    HWND h=CreateWindowW(wc.lpszClassName,L"Wx Remote Desktop — Windows Client 0.1.1",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1100,750,nullptr,nullptr,instance,nullptr);
     if(!h){WSACleanup();return 3;}
     ShowWindow(h,show);MSG msg{};int result=0;
     while((result=GetMessageW(&msg,nullptr,0,0))>0){TranslateMessage(&msg);DispatchMessageW(&msg);}

@@ -6,7 +6,51 @@
 #include <iostream>
 #include <iterator>
 #include "avc_decoder.hpp"
+#include "presenter.hpp"
+#include <chrono>
 #include "../../common/protocol.hpp"
+// Windows CI uses WARP to exercise the actual DXGI swap chain independent of GPU model.
+static LRESULT CALLBACK testWindowProc(HWND h,UINT m,WPARAM w,LPARAM l){
+    if(m==WM_ERASEBKGND)return 1;
+    if(m==WM_PAINT){PAINTSTRUCT ps{};BeginPaint(h,&ps);EndPaint(h,&ps);return 0;}
+    return DefWindowProcW(h,m,w,l);
+}
+static void pumpMessages(){
+    MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
+}
+static void testPresenter(){
+    using wxrd::video::Presenter;
+    using wxrd::video::Frame;
+    WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=testWindowProc;wc.lpszClassName=L"WxRDPresentTest";
+    if(!RegisterClassW(&wc))throw std::runtime_error("Register presentation test window");
+    HWND h=CreateWindowW(wc.lpszClassName,L"WxRD WARP test",WS_OVERLAPPEDWINDOW,40,40,400,300,nullptr,nullptr,wc.hInstance,nullptr);
+    if(!h)throw std::runtime_error("Create presentation test window");
+    try{
+        ShowWindow(h,SW_SHOWNOACTIVATE);pumpMessages();
+        Presenter p(h,true);
+        if(p.bufferCount()!=3)throw std::runtime_error("Expected a three-buffer DXGI swap chain");
+        unsigned completed=0;
+        auto render=[&](std::shared_ptr<const Frame> frame){
+            for(int i=0;i<160;++i){
+                pumpMessages();
+                auto result=p.render(frame);
+                if(result==Presenter::Result::Failed){auto error=p.error();throw std::runtime_error(std::string(error.begin(),error.end()));}
+                if(result==Presenter::Result::Presented){++completed;return;}
+                Sleep(5);
+            }
+            // CI may be running in an occluded desktop session. Do not claim scanout.
+            throw std::runtime_error("WARP present did not complete in 800ms");
+        };
+        auto f=std::make_shared<Frame>();f->width=64;f->height=32;f->bgra.assign(64*32,0xff0055ff);
+        auto f2=std::make_shared<Frame>(*f);f2->bgra.assign(64*32,0xff55ff00);
+        render(f);render(f2);render(f);
+        SetWindowPos(h,nullptr,0,0,500,340,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+        pumpMessages();render(f2);render(nullptr);
+        if(completed!=5||p.bufferCount()!=3)throw std::runtime_error("Tripled swap chain resize/presentation failed");
+        std::cout<<"D3D11 WARP: 3 buffers, 5 presents including resize and blank passed\n";
+    }catch(...){DestroyWindow(h);throw;}
+    DestroyWindow(h);
+}
 int main(int argc,char** argv) {
     using namespace wxrd;
     try {
@@ -19,6 +63,7 @@ int main(int argc,char** argv) {
         const uint8_t padded[]={16,235,0,0,16,235,0,0,128,128,0,0};
         if(video::nv12ToBgra(padded,sizeof(padded),4,2,2,2).bgra!=f.bgra)return 3;
         std::cout<<"NV12 conversion and bounds passed\n";
+        testPresenter();
         if(argc<2)return 0;
         if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)))return 4;
         if(FAILED(MFStartup(MF_VERSION))){CoUninitialize();return 5;}
