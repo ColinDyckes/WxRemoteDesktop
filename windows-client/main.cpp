@@ -29,7 +29,7 @@
 namespace {
 using namespace wxrd;
 using Digest=std::array<uint8_t,32>;
-using video::Frame;
+using Frame=video::DecodedFrame;
 bool all(SOCKET s,void* buf,size_t n,bool write=false) {
     auto* p=static_cast<char*>(buf);
     while(n) {int chunk=int(std::min<size_t>(65536,n));int k=write?send(s,p,chunk,0):recv(s,p,chunk,0);
@@ -53,7 +53,9 @@ class Session {
     std::condition_variable auWake_;
     AuQueue aus_;
     std::atomic<uint64_t> received_{0},decoded_{0},sent_{0},accepted_{0},queued_{0},dropped_{0};
-    std::atomic<bool> everReady_{false};
+    std::atomic<bool> everReady_{false},softwareOnly_{false};
+    Microsoft::WRL::ComPtr<ID3D11Device> decodeDevice_;
+    std::atomic<int> decodeMode_{0}; // 0 waiting, 1 GPU surface, 2 software
     std::mutex sockMutex_,queueMutex_,viewMutex_;
     std::condition_variable wake_;
     SOCKET sock_=INVALID_SOCKET;
@@ -83,16 +85,39 @@ class Session {
             co=true;
             if(FAILED(MFStartup(MF_VERSION)))throw std::runtime_error("Decoder Media Foundation unavailable");
             mf=true;
-            std::unique_ptr<video::AvcDecoder> decoder;
+            std::unique_ptr<video::AvcDecoder> decoder;bool decoderGpu=false;
             while(!stop_) {
                 AuQueue::Item item;
                 {std::unique_lock<std::mutex> lock(auMutex_);auWake_.wait(lock,[&]{return stop_||!aus_.empty();});
                  if(stop_)break;item=aus_.pop();queued_=aus_.size();}
-                if(item.reset||!decoder)decoder=std::make_unique<video::AvcDecoder>(w,h,fps);
-                decoder->push(item.bytes,[this](Frame&& frame){
+                auto emit=[this](Frame&& frame){
                     auto next=std::make_shared<const Frame>(std::move(frame));
-                    std::lock_guard<std::mutex> lock(viewMutex_);latest_=std::move(next);++decoded_;
-                });
+                    std::lock_guard<std::mutex> lock(viewMutex_);
+                    if(next->gpu()&&softwareOnly_)return;
+                    decodeMode_=next->gpu()?1:2;latest_=std::move(next);++decoded_;
+                };
+                // Retry the same independent IDR on software if DXVA setup fails.
+                if(decoderGpu&&softwareOnly_&&!item.reset)continue;
+                if(item.reset&&decoderGpu&&softwareOnly_){decoder.reset();decoderGpu=false;}
+                if(item.reset&&decoder){
+                    try{decoder->resync();}
+                    catch(const std::exception&){decoder.reset();decoderGpu=false;}
+                }
+                if(!decoder){
+                    decoderGpu=false;
+                    if(decodeDevice_&&!softwareOnly_){
+                        try{decoder=std::make_unique<video::AvcDecoder>(w,h,fps,decodeDevice_.Get());decoderGpu=true;}
+                        catch(const std::exception&){softwareOnly_=true;decodeMode_=2;}
+                    }
+                    if(!decoder)decoder=std::make_unique<video::AvcDecoder>(w,h,fps);
+                }
+                try{decoder->push(item.bytes,emit);}
+                catch(const std::exception&){
+                    if(!decoderGpu)throw;
+                    softwareOnly_=true;decodeMode_=2;decoder.reset();decoderGpu=false;
+                    if(item.reset){decoder=std::make_unique<video::AvcDecoder>(w,h,fps);decoder->push(item.bytes,emit);}
+                    else {std::lock_guard<std::mutex> lock(auMutex_);aus_.resync();queued_=aus_.size();dropped_=aus_.dropped();}
+                }
             }
         }catch(const std::exception& e){std::string a=e.what();state(L"Decoder error: "+std::wstring(a.begin(),a.end()));shut();}
         if(mf)MFShutdown();if(co)CoUninitialize();
@@ -164,6 +189,14 @@ class Session {
 public:
     ~Session(){close();}
     void requestStop(){shut();}
+    void requestSoftware(){
+        softwareOnly_=true;decodeMode_=2;
+        {std::lock_guard<std::mutex> lock(auMutex_);aus_.resync();queued_=aus_.size();dropped_=aus_.dropped();}
+        {std::lock_guard<std::mutex> lock(viewMutex_);if(latest_&&latest_->gpu())latest_.reset();}
+    }
+    const wchar_t* decoderStatus()const{
+        switch(decodeMode_.load()){case 1:return L"DXVA / GPU NV12";case 2:return L"Software / CPU BGRA";default:return L"Decoder waiting";}
+    }
     bool active()const{return active_;}
     bool ready()const{return ready_;}
     bool everReady()const{return everReady_;}
@@ -172,8 +205,8 @@ public:
             L" / queue "+std::to_wstring(queued_.load())+L" / dropped "+std::to_wstring(dropped_.load())+
             L" / input "+std::to_wstring(accepted_.load())+L"/"+std::to_wstring(sent_.load());
     }
-    void start(std::wstring ip,unsigned short port,std::string token) {
-        close();stop_=false;active_=true;everReady_=false;received_=decoded_=sent_=accepted_=queued_=dropped_=0;
+    void start(std::wstring ip,unsigned short port,std::string token,ID3D11Device* device) {
+        close();decodeDevice_=device;softwareOnly_=device==nullptr;decodeMode_=0;stop_=false;active_=true;everReady_=false;received_=decoded_=sent_=accepted_=queued_=dropped_=0;
         {std::lock_guard<std::mutex> lock(auMutex_);aus_=AuQueue{};}state(L"Connecting...");
         try{receiver_=std::thread([this,ip=std::move(ip),port,token=std::move(token)]() mutable {run(std::move(ip),port,std::move(token));});}
         catch(...){active_=false;throw;}
@@ -199,6 +232,9 @@ public:
 
 Session session;
 HWND ipEdit,portEdit,tokenEdit,connectButton,disconnectButton,statusLabel,statsLabel,canvas,panButton,zoomLabel;
+HFONT toolbarFont=nullptr;
+UINT windowDpi=96;
+int px(int n){return MulDiv(n,int(windowDpi),96);}
 double zoom=1,panX=0,panY=0;
 bool panMode=false,panning=false,autoReconnect=false,wasReady=false,observedReady=false;
 unsigned retries=0; ULONGLONG retryAt=0; POINT panLast{};
@@ -234,7 +270,7 @@ public:
             width_=width;height_=height;
         }
         if(!FillRect(memory_,&r,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH))))return false;
-        if(frame){
+        if(frame&&!frame->gpu()){
             auto v=Viewport::fit(width,height,frame->width,frame->height,zoom,panX,panY);
             BITMAPINFO bmi{};bmi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth=LONG(frame->width);bmi.bmiHeader.biHeight=-LONG(frame->height);
@@ -283,16 +319,21 @@ LRESULT CALLBACK canvasProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     case WM_PAINT:{
         PAINTSTRUCT ps{};HDC dc=BeginPaint(h,&ps);RECT r{};GetClientRect(h,&r);
         if(displayed&&!presenter&&!gdiFallback){
-            try{presenter=std::make_unique<video::Presenter>(h);rendererStatus=presenter->backend();bufferedPaint.reset();}
+            try{presenter=std::make_unique<video::Presenter>(h);rendererStatus=std::wstring(presenter->backend())+L" / "+presenter->adapterName();bufferedPaint.reset();}
             catch(const std::exception& e){std::string a=e.what();useFallback(std::wstring(a.begin(),a.end()));}
         }
         if(presenter){
             auto result=presenter->render(displayed,zoom,panX,panY);
             presentPending=result==video::Presenter::Result::Deferred;
             if(presentPending)++deferrals;else if(result==video::Presenter::Result::Presented)++presents;
-            if(result==video::Presenter::Result::Failed)useFallback(presenter->error());
+            if(result==video::Presenter::Result::Failed){
+                if(displayed&&displayed->gpu()){
+                    session.requestSoftware();displayed.reset();presentPending=true;
+                    OutputDebugStringW((L"GPU surface render failed; switching to software: "+presenter->error()+L"\n").c_str());
+                }else useFallback(presenter->error());
+            }
         }
-        if(!presenter)presentPending=!bufferedPaint.draw(dc,r,displayed);
+        if(!presenter){if(displayed&&displayed->gpu()){session.requestSoftware();displayed.reset();}presentPending=!bufferedPaint.draw(dc,r,displayed);}
         EndPaint(h,&ps);return 0;}
     case WM_MOUSEMOVE:
         if(panning){POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};adjustView(panLast.x,panLast.y,p.x,p.y,1);panLast=p;}
@@ -323,8 +364,8 @@ LRESULT CALLBACK canvasProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     return DefWindowProcW(h,m,w,l);
 }
 HWND control(HWND parent,const wchar_t* cls,const wchar_t* label,DWORD style,int x,int y,int w,int h,int id=0) {
-    auto c=CreateWindowExW(std::wstring(cls)==L"EDIT"?WS_EX_CLIENTEDGE:0,cls,label,WS_CHILD|WS_VISIBLE|style,x,y,w,h,parent,reinterpret_cast<HMENU>(INT_PTR(id)),GetModuleHandleW(nullptr),nullptr);
-    SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),TRUE);return c;
+    auto c=CreateWindowExW(std::wstring(cls)==L"EDIT"?WS_EX_CLIENTEDGE:0,cls,label,WS_CHILD|WS_VISIBLE|style,px(x),px(y),px(w),px(h),parent,reinterpret_cast<HMENU>(INT_PTR(id)),GetModuleHandleW(nullptr),nullptr);
+    SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(toolbarFont?toolbarFont:GetStockObject(DEFAULT_GUI_FONT)),TRUE);return c;
 }
 bool doConnect(HWND h,bool automatic=false) {
     try {
@@ -346,7 +387,12 @@ bool doConnect(HWND h,bool automatic=false) {
             if(!client::saveSettings({ip,p,savedToken}))MessageBoxW(h,L"Unable to save connection settings.",L"Settings",MB_OK|MB_ICONWARNING);
             SecureZeroMemory(savedToken.data(),savedToken.size()*sizeof(wchar_t));
         }
-        releaseInput();session.start(ip,static_cast<unsigned short>(port),std::move(token));
+        releaseInput();
+        if(!presenter&&!gdiFallback){
+            try{presenter=std::make_unique<video::Presenter>(canvas);rendererStatus=std::wstring(presenter->backend())+L" / "+presenter->adapterName();bufferedPaint.reset();}
+            catch(const std::exception& e){std::string a=e.what();useFallback(std::wstring(a.begin(),a.end()));}
+        }
+        session.start(ip,static_cast<unsigned short>(port),std::move(token),presenter?presenter->decoderDevice():nullptr);
         presents=deferrals=0;lastFrameAt=GetTickCount64();firstFrameAt=0;wasReady=false;observedReady=false;retryAt=0;autoReconnect=true;
         if(!automatic)SetFocus(canvas);return true;
     }catch(const std::exception& e){std::string a=e.what();std::wstring message(a.begin(),a.end());if(!automatic)MessageBoxW(h,message.c_str(),L"Connect",MB_OK|MB_ICONERROR);return false;}
@@ -354,32 +400,34 @@ bool doConnect(HWND h,bool automatic=false) {
 LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     switch(m) {
     case WM_CREATE:{
+        windowDpi=GetDpiForWindow(h);
+        toolbarFont=CreateFontW(-px(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Segoe UI");
         auto saved=client::loadSettings();
-        control(h,L"STATIC",L"Host IPv4",0,10,11,60,20);
-        ipEdit=control(h,L"EDIT",saved.ip.c_str(),ES_AUTOHSCROLL|WS_TABSTOP,76,8,150,24);
-        control(h,L"STATIC",L"Port",0,236,11,30,20);
-        portEdit=control(h,L"EDIT",saved.port.c_str(),ES_NUMBER|WS_TABSTOP,272,8,65,24);
-        control(h,L"STATIC",L"Token",0,347,11,40,20);
-        tokenEdit=control(h,L"EDIT",saved.token.c_str(),ES_PASSWORD|ES_AUTOHSCROLL|WS_TABSTOP,393,8,210,24);
+        control(h,L"STATIC",L"Host IPv4",0,10,11,68,20);
+        ipEdit=control(h,L"EDIT",saved.ip.c_str(),ES_AUTOHSCROLL|WS_TABSTOP,80,8,146,26);
+        control(h,L"STATIC",L"Port",0,236,11,36,20);
+        portEdit=control(h,L"EDIT",saved.port.c_str(),ES_NUMBER|WS_TABSTOP,276,8,66,26);
+        control(h,L"STATIC",L"Token",0,352,11,50,20);
+        tokenEdit=control(h,L"EDIT",saved.token.c_str(),ES_PASSWORD|ES_AUTOHSCROLL|WS_TABSTOP,405,8,198,26);
         SendMessageW(tokenEdit,EM_SETLIMITTEXT,64,0);
-        connectButton=control(h,L"BUTTON",L"Connect",BS_PUSHBUTTON|WS_TABSTOP,613,8,90,24,Connect);
-        disconnectButton=control(h,L"BUTTON",L"Disconnect",BS_PUSHBUTTON|WS_TABSTOP,713,8,100,24,Disconnect);
+        connectButton=control(h,L"BUTTON",L"Connect",BS_PUSHBUTTON|WS_TABSTOP,613,8,96,26,Connect);
+        disconnectButton=control(h,L"BUTTON",L"Disconnect",BS_PUSHBUTTON|WS_TABSTOP,719,8,106,26,Disconnect);
         if(!saved.token.empty())SecureZeroMemory(saved.token.data(),saved.token.size()*sizeof(wchar_t));
-        control(h,L"BUTTON",L"Reconnect",BS_PUSHBUTTON|WS_TABSTOP,10,38,96,24,Reconnect);
-        control(h,L"BUTTON",L"Fit",BS_PUSHBUTTON|WS_TABSTOP,116,38,55,24,Fit);
-        control(h,L"BUTTON",L"-",BS_PUSHBUTTON|WS_TABSTOP,181,38,38,24,ZoomOut);
-        control(h,L"BUTTON",L"+",BS_PUSHBUTTON|WS_TABSTOP,229,38,38,24,ZoomIn);
-        zoomLabel=control(h,L"STATIC",L"100%",0,277,42,65,20);
-        panButton=control(h,L"BUTTON",L"Pan",BS_AUTOCHECKBOX|BS_PUSHLIKE|WS_TABSTOP,350,38,65,24,Pan);
-        control(h,L"BUTTON",L"Forget token",BS_PUSHBUTTON|WS_TABSTOP,425,38,100,24,Forget);
-        statusLabel=control(h,L"STATIC",L"Trusted LAN / encrypted private VPN only. Enter the host IP and token.",SS_LEFT,10,68,800,22);
-        statsLabel=control(h,L"STATIC",L"",SS_LEFT,10,90,800,22);
-        canvas=control(h,L"WxRDVideo",L"",WS_TABSTOP|WS_CLIPSIBLINGS,0,116,800,500);
+        control(h,L"BUTTON",L"Reconnect",BS_PUSHBUTTON|WS_TABSTOP,10,40,106,26,Reconnect);
+        control(h,L"BUTTON",L"Fit",BS_PUSHBUTTON|WS_TABSTOP,126,40,55,26,Fit);
+        control(h,L"BUTTON",L"-",BS_PUSHBUTTON|WS_TABSTOP,191,40,38,26,ZoomOut);
+        control(h,L"BUTTON",L"+",BS_PUSHBUTTON|WS_TABSTOP,239,40,38,26,ZoomIn);
+        zoomLabel=control(h,L"STATIC",L"100%",0,287,44,65,20);
+        panButton=control(h,L"BUTTON",L"Pan",BS_AUTOCHECKBOX|BS_PUSHLIKE|WS_TABSTOP,360,40,65,26,Pan);
+        control(h,L"BUTTON",L"Forget token",BS_PUSHBUTTON|WS_TABSTOP,435,40,116,26,Forget);
+        statusLabel=control(h,L"STATIC",L"Trusted LAN / encrypted private VPN only. Enter the host IP and token.",SS_LEFT,10,73,820,22);
+        statsLabel=control(h,L"STATIC",L"",SS_LEFT,10,95,820,22);
+        canvas=control(h,L"WxRDVideo",L"",WS_TABSTOP|WS_CLIPSIBLINGS,0,121,800,500);
         SetTimer(h,1,16,nullptr);return 0;}
     case WM_GETMINMAXINFO:{
-        auto* mm=reinterpret_cast<MINMAXINFO*>(l);mm->ptMinTrackSize.x=850;mm->ptMinTrackSize.y=280;return 0;}
+        auto* mm=reinterpret_cast<MINMAXINFO*>(l);mm->ptMinTrackSize.x=px(860);mm->ptMinTrackSize.y=px(280);return 0;}
     case WM_SIZE:
-        if(canvas){MoveWindow(canvas,0,116,LOWORD(l),std::max(0,int(HIWORD(l))-116),TRUE);MoveWindow(statusLabel,10,68,std::max(0,int(LOWORD(l))-20),22,TRUE);MoveWindow(statsLabel,10,90,std::max(0,int(LOWORD(l))-20),22,TRUE);}return 0;
+        if(canvas){MoveWindow(canvas,0,px(121),LOWORD(l),std::max(0,int(HIWORD(l))-px(121)),TRUE);MoveWindow(statusLabel,px(10),px(73),std::max(0,int(LOWORD(l))-px(20)),px(22),TRUE);MoveWindow(statsLabel,px(10),px(95),std::max(0,int(LOWORD(l))-px(20)),px(22),TRUE);}return 0;
     case WM_COMMAND:
         if(HIWORD(w)==EN_CHANGE&&(reinterpret_cast<HWND>(l)==ipEdit||reinterpret_cast<HWND>(l)==portEdit||reinterpret_cast<HWND>(l)==tokenEdit)){
             autoReconnect=false;retryAt=0;return 0;
@@ -411,13 +459,13 @@ LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l) {
         }
         if(GetTickCount64()-lastStatus<250)return 0;
         lastStatus=GetTickCount64();
-        auto s=session.status();if(!s.empty()){if(session.ready()&&GetTickCount64()-lastFrameAt>2000)s+=L" | VIDEO STALE"; if(retryAt)s+=L" | Reconnecting";s+=L" | "+rendererStatus;if(s!=readText(statusLabel))SetWindowTextW(statusLabel,s.c_str());}
+        auto s=session.status();if(!s.empty()){if(session.ready()&&GetTickCount64()-lastFrameAt>2000)s+=L" | VIDEO STALE"; if(retryAt)s+=L" | Reconnecting";s+=L" | "+std::wstring(session.decoderStatus())+L" | "+rendererStatus;if(s!=readText(statusLabel))SetWindowTextW(statusLabel,s.c_str());}
         auto stats=session.counters()+L" / present "+std::to_wstring(presents)+L" / deferred "+std::to_wstring(deferrals);
         if(stats!=readText(statsLabel))SetWindowTextW(statsLabel,stats.c_str());
         auto z=std::to_wstring(int(zoom*100+0.5))+L"%";if(z!=readText(zoomLabel))SetWindowTextW(zoomLabel,z.c_str());
         EnableWindow(connectButton,!session.active());EnableWindow(disconnectButton,session.active()||retryAt!=0);return 0;}
     case WM_ACTIVATE:if(LOWORD(w)==WA_INACTIVE)releaseInput();return 0;
-    case WM_DESTROY:KillTimer(h,1);releaseInput();session.close();PostQuitMessage(0);return 0;
+    case WM_DESTROY:KillTimer(h,1);releaseInput();session.close();if(toolbarFont){DeleteObject(toolbarFont);toolbarFont=nullptr;}PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(h,m,w,l);
 }
@@ -428,8 +476,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     WNDCLASSW vc{};vc.hInstance=instance;vc.lpfnWndProc=canvasProc;vc.lpszClassName=L"WxRDVideo";vc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     WNDCLASSW wc{};wc.hInstance=instance;wc.lpfnWndProc=windowProc;wc.lpszClassName=L"WxRDClient";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_BTNFACE+1);
     if(!RegisterClassW(&vc)||!RegisterClassW(&wc)){WSACleanup();return 2;}
-    HWND h=CreateWindowW(wc.lpszClassName,L"Wx Remote Desktop — Windows Client 0.1.2",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1100,750,nullptr,nullptr,instance,nullptr);
+    HWND h=CreateWindowW(wc.lpszClassName,L"Wx Remote Desktop - Windows Client 0.1.3",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1100,750,nullptr,nullptr,instance,nullptr);
     if(!h){WSACleanup();return 3;}
+    RECT initial{};GetWindowRect(h,&initial);
+    if(initial.right-initial.left<px(900))SetWindowPos(h,nullptr,0,0,px(1100),px(750),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
     ShowWindow(h,show);MSG msg{};int result=0;
     while((result=GetMessageW(&msg,nullptr,0,0))>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
     WSACleanup();return result<0?4:int(msg.wParam);

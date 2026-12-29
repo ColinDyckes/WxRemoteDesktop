@@ -21,7 +21,7 @@ static void pumpMessages(){
 }
 static void testPresenter(){
     using wxrd::video::Presenter;
-    using wxrd::video::Frame;
+    using Frame=wxrd::video::DecodedFrame;
     WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=testWindowProc;wc.lpszClassName=L"WxRDPresentTest";
     if(!RegisterClassW(&wc))throw std::runtime_error("Register presentation test window");
     HWND h=CreateWindowW(wc.lpszClassName,L"WxRD WARP test",WS_OVERLAPPEDWINDOW,40,40,400,300,nullptr,nullptr,wc.hInstance,nullptr);
@@ -47,7 +47,26 @@ static void testPresenter(){
         render(f);render(f2,2,100,-50);render(f,8,-200,100);
         SetWindowPos(h,nullptr,0,0,500,340,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
         pumpMessages();render(f2);render(nullptr);
-        if(completed!=5||p.bufferCount()!=3)throw std::runtime_error("Tripled swap chain resize/presentation failed");
+        // Exercise actual GPU-plane shader and texture copy when WARP exposes NV12.
+        auto gpu=std::make_shared<Frame>();gpu->width=64;gpu->height=32;
+        D3D11_TEXTURE2D_DESC d{};d.Width=64;d.Height=32;d.MipLevels=1;d.ArraySize=1;
+        d.Format=DXGI_FORMAT_NV12;d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        std::vector<uint8_t> nv12(64*32*3/2,128);
+        D3D11_SUBRESOURCE_DATA init{};init.pSysMem=nv12.data();init.SysMemPitch=64;
+        UINT support=0;
+        auto* device=p.renderingDevice();
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> y,uv;
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};view.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;view.Texture2D.MipLevels=1;
+        view.Format=DXGI_FORMAT_R8_UNORM;
+        bool supported=SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_NV12,&support))&&(support&D3D11_FORMAT_SUPPORT_TEXTURE2D)&&
+            SUCCEEDED(device->CreateTexture2D(&d,&init,&gpu->surface))&&SUCCEEDED(device->CreateShaderResourceView(gpu->surface.Get(),&view,&y));
+        view.Format=DXGI_FORMAT_R8G8_UNORM;
+        supported=supported&&SUCCEEDED(device->CreateShaderResourceView(gpu->surface.Get(),&view,&uv));
+        if(supported){
+            render(gpu,2,100,-50);render(f); // switch back to CPU BGRA
+            std::cout<<"GPU NV12 copy, shader and BGRA transition passed\n";
+        }else std::cout<<"GPU NV12 surface test skipped: runner WARP lacks NV12 texture support\n";
+        if((completed!=5&&completed!=7)||p.bufferCount()!=3)throw std::runtime_error("Tripled swap chain resize/presentation failed");
         std::cout<<"D3D11 WARP: 3 buffers, 5 presents including zoom, pan, resize and blank passed\n";
     }catch(...){DestroyWindow(h);throw;}
     DestroyWindow(h);
@@ -85,9 +104,12 @@ int main(int argc,char** argv) {
         try{
             std::ifstream in(argv[1],std::ios::binary);if(!in)throw std::runtime_error("Cannot open AVC fixture");
             Bytes stream((std::istreambuf_iterator<char>(in)),{});
-            video::AvcDecoder d(320,240,30);AccessUnits units;unsigned count=0;
+            video::AvcDecoder d(320,240,30);AccessUnits units;unsigned count=0;bool resynced=false;
             auto emit=[&](const uint8_t* p,size_t n){
-                d.push(Bytes(p,p+n),[&](video::Frame&& image){
+                Bytes au(p,p+n);
+                bool idr=false;for(auto x:nals(au))idr|=x.type==5;
+                if(idr&&count>=10&&!resynced){d.resync();resynced=true;}
+                d.push(au,[&](video::DecodedFrame&& image){
                     if(image.width!=320||image.height!=240||image.bgra.size()!=320*240)throw std::runtime_error("Bad decoded dimensions");
                     ++count;
                 });return true;

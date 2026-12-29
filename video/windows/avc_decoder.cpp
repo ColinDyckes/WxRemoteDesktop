@@ -20,12 +20,24 @@ static void check(HRESULT hr,const char* stage) {
 }
 struct AvcDecoder::Impl {
     ComPtr<IMFTransform> mft;
+    ComPtr<IMFDXGIDeviceManager> manager;
     unsigned width,height,rate,pitch=0,rows=0;
     LONGLONG index=0;
     // The built-in synchronous decoder avoids extra dependencies.
-    Impl(unsigned w,unsigned h,unsigned f):width(w),height(h),rate(f) {
+    Impl(unsigned w,unsigned h,unsigned f,ID3D11Device* device):width(w),height(h),rate(f) {
         const CLSID decoder={0x62CE7E72,0x4C71,0x4D20,{0xB1,0x5D,0x45,0x28,0x31,0xA8,0x7D,0x9D}};
         check(CoCreateInstance(decoder,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(mft.GetAddressOf())),"Create AVC decoder");
+        ComPtr<IMFAttributes> attributes;
+        if(SUCCEEDED(mft->GetAttributes(&attributes)))attributes->SetUINT32(MF_LOW_LATENCY,TRUE);
+        if(device){
+            UINT32 aware=0,token=0;
+            if(!attributes||FAILED(attributes->GetUINT32(MF_SA_D3D11_AWARE,&aware))||!aware)
+                throw std::runtime_error("AVC decoder is not D3D11 aware");
+            check(MFCreateDXGIDeviceManager(&token,&manager),"Create DXGI device manager");
+            check(manager->ResetDevice(device,token),"Bind decoder D3D11 device");
+            check(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(manager.Get())),
+                "Enable D3D11 DXVA");
+        }
         ComPtr<IMFMediaType> in;
         check(MFCreateMediaType(&in),"Create input type");
         check(in->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video),"Input major type");
@@ -38,7 +50,7 @@ struct AvcDecoder::Impl {
         check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0),"Begin streaming");
         check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0),"Start stream");
     }
-    ~Impl() {if(mft) {mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0);}}
+    ~Impl() {if(mft) {mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0);if(manager)mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,0);}}
     void outputType() {
         for(DWORD i=0;;++i) {
             ComPtr<IMFMediaType> t;
@@ -62,7 +74,22 @@ struct AvcDecoder::Impl {
         check(alignment?MFCreateAlignedMemoryBuffer(length,alignment-1,&b):MFCreateMemoryBuffer(length,&b),"Create sample buffer");
         check(s->AddBuffer(b.Get()),"Add sample buffer");return s;
     }
-    Frame convert(IMFSample* s) {
+    DecodedFrame convert(IMFSample* s) {
+        if(manager){
+            ComPtr<IMFMediaBuffer> buffer;ComPtr<IMFDXGIBuffer> dxgi;
+            if(SUCCEEDED(s->GetBufferByIndex(0,&buffer))&&SUCCEEDED(buffer.As(&dxgi))){
+                DecodedFrame f;f.width=width;f.height=height;
+                check(dxgi->GetResource(IID_PPV_ARGS(f.surface.GetAddressOf())),"Get GPU decoder surface");
+                check(dxgi->GetSubresourceIndex(&f.subresource),"Get decoder surface index");
+                D3D11_TEXTURE2D_DESC d{};f.surface->GetDesc(&d);
+                if(d.Format!=DXGI_FORMAT_NV12||d.Width<width||d.Height<height||f.subresource>=d.ArraySize*d.MipLevels)
+                    throw std::runtime_error("Unexpected DXVA NV12 texture layout");
+                f.sample=s;return f;
+            }
+            // A DXVA session returning system memory is not a GPU-native path.
+            // Fall back explicitly rather than reporting hardware decoding.
+            throw std::runtime_error("Decoder did not supply a DXGI surface");
+        }
         ComPtr<IMFMediaBuffer> b;
         check(s->ConvertToContiguousBuffer(&b),"Get decoded buffer");
         ComPtr<IMF2DBuffer> b2;
@@ -74,21 +101,21 @@ struct AvcDecoder::Impl {
             UINT32 w=0,h=0;
             check(mft->GetOutputCurrentType(0,&type),"Get current output type");
             check(MFGetAttributeSize(type.Get(),MF_MT_FRAME_SIZE,&w,&h),"Get contiguous size");
-            return nv12ToBgra(data.data(),data.size(),w,h,width,height);
+            return DecodedFrame(nv12ToBgra(data.data(),data.size(),w,h,width,height));
         }
         BYTE* p=nullptr;DWORD maximum=0,length=0;
         check(b->Lock(&p,&maximum,&length),"Lock NV12");
         try {
             auto result=nv12ToBgra(p,length,pitch,rows,width,height);
-            b->Unlock();return result;
+            b->Unlock();return DecodedFrame(std::move(result));
         } catch(...) {b->Unlock();throw;}
     }
-    void drain(const std::function<void(Frame&&)>& emit) {
+    void drain(const std::function<void(DecodedFrame&&)>& emit) {
         for(;;) {
             MFT_OUTPUT_STREAM_INFO info{};
             check(mft->GetOutputStreamInfo(0,&info),"Get output buffers");
             ComPtr<IMFSample> own;
-            if(!(info.dwFlags&MFT_OUTPUT_STREAM_PROVIDES_SAMPLES))
+            if(!(info.dwFlags&MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)&&!(manager&&(info.dwFlags&MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)))
                 own=sample(std::max<DWORD>(info.cbSize,DWORD(std::size_t(pitch)*rows*3/2)),info.cbAlignment);
             MFT_OUTPUT_DATA_BUFFER out{};out.dwStreamID=0;out.pSample=own.Get();DWORD status=0;
             HRESULT hr=mft->ProcessOutput(0,1,&out,&status);
@@ -101,7 +128,8 @@ struct AvcDecoder::Impl {
             if(out.pSample && !(out.dwStatus&MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)) emit(convert(out.pSample));
         }
     }
-    void push(const std::vector<std::uint8_t>& au,const std::function<void(Frame&&)>& emit) {
+    void resync(){check(mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0),"Flush decoder references");check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0),"Restart decoder stream");}
+    void push(const std::vector<std::uint8_t>& au,const std::function<void(DecodedFrame&&)>& emit) {
         auto s=sample(DWORD(au.size()));
         ComPtr<IMFMediaBuffer> b;check(s->GetBufferByIndex(0,&b),"Get AVC buffer");
         BYTE* p=nullptr;check(b->Lock(&p,nullptr,nullptr),"Lock AVC input");
@@ -114,7 +142,8 @@ struct AvcDecoder::Impl {
         check(hr,"Submit AVC input");++index;drain(emit);
     }
 };
-AvcDecoder::AvcDecoder(unsigned w,unsigned h,unsigned f):p_(std::make_unique<Impl>(w,h,f)){}
+AvcDecoder::AvcDecoder(unsigned w,unsigned h,unsigned f,ID3D11Device* device):p_(std::make_unique<Impl>(w,h,f,device)){}
 AvcDecoder::~AvcDecoder()=default;
-void AvcDecoder::push(const std::vector<std::uint8_t>& au,const std::function<void(Frame&&)>& emit){p_->push(au,emit);}
+void AvcDecoder::resync(){p_->resync();}
+void AvcDecoder::push(const std::vector<std::uint8_t>& au,const std::function<void(DecodedFrame&&)>& emit){p_->push(au,emit);}
 }

@@ -20,9 +20,10 @@ private:
         return sps&&pps&&idr;
     }
 public:
+    void resync(){dropped_+=queue_.size();queue_.clear();bytes_=0;needIdr_=true;}
     bool push(Bytes au) {
         if(queue_.size()>=capacity||bytes_+au.size()>byteLimit){
-            dropped_+=queue_.size();queue_.clear();bytes_=0;needIdr_=true;
+            resync();
         }
         if(needIdr_&&!restart(au)){++dropped_;return false;}
         bool reset=needIdr_;needIdr_=false;bytes_+=au.size();

@@ -75,6 +75,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\video\windows\avc_decoder.hpp" />
+    <ClInclude Include="..\video\windows\decoded_frame.hpp" />
     <ClInclude Include="..\video\windows\presenter.hpp" />
     <ClInclude Include="..\video\frame.hpp" />
     <ClInclude Include="..\common\protocol.hpp" />

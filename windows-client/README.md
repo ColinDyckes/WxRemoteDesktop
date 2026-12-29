@@ -1,4 +1,4 @@
-# Wx Remote Desktop Windows native client V0.1.2
+# Wx Remote Desktop Windows native client V0.1.3
 Experimental native Win32 C++17 client, no Qt/.NET/MFC or third-party DLLs.
 Use Windows 10/11 with Media Foundation (N editions require Media Feature Pack).
 Visual Studio 2026 (v145) or VS 2022 (v143), Desktop development with C++, Windows SDK.
@@ -35,3 +35,5 @@ flags no new frame for two seconds, not proof of remote input failure. Input sen
 is socket completion, not server acknowledgement. Renderer remains HWND-thread owned.
 AVC only, CPU NV12-to-BGRA, BT.709 limited-range; no clipboard or fullscreen yet.
 Physical responsiveness and 4K60 performance require testing.
+
+V0.1.3: the hardware-capable D3D11 adapter is probed for H.264/NV12. The Media Foundation decoder receives a DXGI device manager for DXVA, and decoded GPU surfaces are copied on-GPU into an NV12 shader resource; GPU shader performs BT.709 limited-range colour conversion, zoom and scale. No GPU readback or CPU BGRA conversion on this path. Hardware availability, decoder setup and returned DXGI surfaces determine the active mode; failures switch to software BGRA at a self-contained IDR. Status identifies DXVA/GPU NV12 vs software/CPU BGRA; GPU hardware decode is only established on a compatible physical machine. The existing D3D11 swap chain remains triple buffered. Toolbar controls scale at startup DPI; ASCII window title.
