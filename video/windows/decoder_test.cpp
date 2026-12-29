@@ -7,6 +7,7 @@
 #include <iterator>
 #include "avc_decoder.hpp"
 #include "presenter.hpp"
+#include "../../windows-client/settings.hpp"
 #include <chrono>
 #include "../../common/protocol.hpp"
 // Windows CI uses WARP to exercise the actual DXGI swap chain independent of GPU model.
@@ -30,10 +31,10 @@ static void testPresenter(){
         Presenter p(h,true);
         if(p.bufferCount()!=3)throw std::runtime_error("Expected a three-buffer DXGI swap chain");
         unsigned completed=0;
-        auto render=[&](std::shared_ptr<const Frame> frame){
+        auto render=[&](std::shared_ptr<const Frame> frame,double zoom=1,double x=0,double y=0){
             for(int i=0;i<160;++i){
                 pumpMessages();
-                auto result=p.render(frame);
+                auto result=p.render(frame,zoom,x,y);
                 if(result==Presenter::Result::Failed){auto error=p.error();throw std::runtime_error(std::string(error.begin(),error.end()));}
                 if(result==Presenter::Result::Presented){++completed;return;}
                 Sleep(5);
@@ -43,13 +44,25 @@ static void testPresenter(){
         };
         auto f=std::make_shared<Frame>();f->width=64;f->height=32;f->bgra.assign(64*32,0xff0055ff);
         auto f2=std::make_shared<Frame>(*f);f2->bgra.assign(64*32,0xff55ff00);
-        render(f);render(f2);render(f);
+        render(f);render(f2,2,100,-50);render(f,8,-200,100);
         SetWindowPos(h,nullptr,0,0,500,340,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
         pumpMessages();render(f2);render(nullptr);
         if(completed!=5||p.bufferCount()!=3)throw std::runtime_error("Tripled swap chain resize/presentation failed");
-        std::cout<<"D3D11 WARP: 3 buffers, 5 presents including resize and blank passed\n";
+        std::cout<<"D3D11 WARP: 3 buffers, 5 presents including zoom, pan, resize and blank passed\n";
     }catch(...){DestroyWindow(h);throw;}
     DestroyWindow(h);
+}
+static void testSettings(){
+    using namespace wxrd::client;
+    const std::wstring path=L"Software\\WxRemoteDesktop\\Test-"+std::to_wstring(GetCurrentProcessId());
+    struct Cleanup {const std::wstring& p;~Cleanup(){RegDeleteKeyW(HKEY_CURRENT_USER,p.c_str());}} cleanup{path};
+    Settings s{L"192.0.2.10",L"48990",std::wstring(64,L'a')};
+    if(!saveSettings(s,path.c_str()))throw std::runtime_error("Save test settings");
+    auto actual=loadSettings(path.c_str());
+    if(actual.ip!=s.ip||actual.port!=s.port||actual.token!=s.token)throw std::runtime_error("Settings round trip");
+    s.token.clear();if(!saveSettings(s,path.c_str())||!loadSettings(path.c_str()).token.empty())
+        throw std::runtime_error("Forget token failed");
+    std::cout<<"DPAPI settings round trip and forget passed\n";
 }
 int main(int argc,char** argv) {
     using namespace wxrd;
@@ -63,6 +76,7 @@ int main(int argc,char** argv) {
         const uint8_t padded[]={16,235,0,0,16,235,0,0,128,128,0,0};
         if(video::nv12ToBgra(padded,sizeof(padded),4,2,2,2).bgra!=f.bgra)return 3;
         std::cout<<"NV12 conversion and bounds passed\n";
+        testSettings();
         testPresenter();
         if(argc<2)return 0;
         if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)))return 4;

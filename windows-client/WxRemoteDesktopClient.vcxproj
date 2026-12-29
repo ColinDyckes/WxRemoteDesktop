@@ -48,7 +48,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>ws2_32.lib;bcrypt.lib;user32.lib;gdi32.lib;ole32.lib;mfplat.lib;mf.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>ws2_32.lib;bcrypt.lib;crypt32.lib;advapi32.lib;user32.lib;gdi32.lib;ole32.lib;mfplat.lib;mf.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
@@ -64,7 +64,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>ws2_32.lib;bcrypt.lib;user32.lib;gdi32.lib;ole32.lib;mfplat.lib;mf.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>ws2_32.lib;bcrypt.lib;crypt32.lib;advapi32.lib;user32.lib;gdi32.lib;ole32.lib;mfplat.lib;mf.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
@@ -78,6 +78,8 @@
     <ClInclude Include="..\video\windows\presenter.hpp" />
     <ClInclude Include="..\video\frame.hpp" />
     <ClInclude Include="..\common\protocol.hpp" />
+    <ClInclude Include="au_queue.hpp" />
+    <ClInclude Include="settings.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />

@@ -13,6 +13,9 @@ jobs:
     steps:
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - uses: actions/checkout@v4
+      - name: Test bounded AU queue and viewport
+        run: g++ -std=c++17 tests/windows_au_queue_test.cpp -o /tmp/wx-au-test && /tmp/wx-au-test
       - name: Generate original AVC test pattern
         run: ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x240:rate=30 -frames:v 60 -c:v libx264 -preset ultrafast -tune zerolatency -g 15 -bf 0 -bsf:v h264_metadata=aud=insert -f h264 fixture.h264
       - uses: actions/upload-artifact@v4
@@ -51,6 +54,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: WxRemoteDesktop-Windows-Client-0.1.1-win64
+          name: WxRemoteDesktop-Windows-Client-0.1.2-win64
           path: build-vs/x64/Release/WxRemoteDesktopClient.exe
           if-no-files-found: error

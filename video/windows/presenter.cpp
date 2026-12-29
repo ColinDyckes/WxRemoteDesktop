@@ -21,6 +21,7 @@ static void check(HRESULT hr,const char* stage) {if(FAILED(hr))throw std::runtim
 static constexpr char shader[]=R"(
 Texture2D image : register(t0);
 SamplerState linearSampler : register(s0);
+cbuffer View : register(b0) { float2 uvOffset; float2 uvScale; };
 struct Output { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 Output vertex(uint id : SV_VertexID) {
     Output o;
@@ -28,7 +29,7 @@ Output vertex(uint id : SV_VertexID) {
     o.position=float4(o.uv*float2(2,-2)+float2(-1,1),0,1);
     return o;
 }
-float4 pixel(Output i) : SV_TARGET { return float4(image.Sample(linearSampler,i.uv).rgb,1); }
+float4 pixel(Output i) : SV_TARGET { return float4(image.Sample(linearSampler,uvOffset+i.uv*uvScale).rgb,1); }
 )";
 struct Presenter::Impl {
     HWND window;
@@ -39,6 +40,7 @@ struct Presenter::Impl {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11Buffer> viewConstants;
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> textureView;
     HANDLE latency=nullptr;
@@ -85,6 +87,8 @@ struct Presenter::Impl {
         sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxAnisotropy=1;sd.MaxLOD=D3D11_FLOAT32_MAX;
         check(device->CreateSamplerState(&sd,&sampler),"Create video sampler");
+        D3D11_BUFFER_DESC cd{};cd.ByteWidth=16;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        check(device->CreateBuffer(&cd,nullptr,&viewConstants),"Create viewport constants");
         makeTarget();
         // Acquire only after all throwing initialization, so destructor closes handle.
         latency=chain->GetFrameLatencyWaitableObject();
@@ -127,7 +131,7 @@ struct Presenter::Impl {
         for(unsigned y=0;y<th;++y)std::memcpy(dest+size_t(y)*dst.RowPitch,source+size_t(y)*row,row);
         context->Unmap(texture.Get(),0);uploaded=f;
     }
-    Result render(const std::shared_ptr<const Frame>& f) {
+    Result render(const std::shared_ptr<const Frame>& f,double zoom,double panX,double panY) {
         RECT r{};GetClientRect(window,&r);
         if(r.right<=0||r.bottom<=0||IsIconic(GetAncestor(window,GA_ROOT)))return Result::Deferred;
         if(occluded) {
@@ -148,8 +152,14 @@ struct Presenter::Impl {
         ID3D11RenderTargetView* rt=target.Get();
         context->OMSetRenderTargets(1,&rt,nullptr);context->ClearRenderTargetView(rt,black);
         if(f) {
-            auto v=Viewport::fit(width,height,f->width,f->height);
-            D3D11_VIEWPORT vp{};vp.TopLeftX=float(v.x);vp.TopLeftY=float(v.y);vp.Width=float(v.w);vp.Height=float(v.h);vp.MaxDepth=1;
+            auto v=Viewport::fit(width,height,f->width,f->height,zoom,panX,panY);
+            // Clip the large zoomed rectangle before setting the D3D viewport.
+            double left=std::clamp(v.x,0.0,double(width)),top=std::clamp(v.y,0.0,double(height));
+            double right=std::clamp(v.x+v.w,left,double(width)),bottom=std::clamp(v.y+v.h,top,double(height));
+            float uv[4]={float((left-v.x)/v.w),float((top-v.y)/v.h),float((right-left)/v.w),float((bottom-top)/v.h)};
+            context->UpdateSubresource(viewConstants.Get(),0,nullptr,uv,0,0);
+            auto* cb=viewConstants.Get();context->PSSetConstantBuffers(0,1,&cb);
+            D3D11_VIEWPORT vp{};vp.TopLeftX=float(left);vp.TopLeftY=float(top);vp.Width=float(right-left);vp.Height=float(bottom-top);vp.MaxDepth=1;
             context->RSSetViewports(1,&vp);context->IASetInputLayout(nullptr);
             context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context->VSSetShader(vs.Get(),nullptr,0);context->PSSetShader(ps.Get(),nullptr,0);
@@ -167,8 +177,8 @@ struct Presenter::Impl {
 };
 Presenter::Presenter(HWND window,bool forceWarp):p_(std::make_unique<Impl>(window,forceWarp)){}
 Presenter::~Presenter()=default;
-Presenter::Result Presenter::render(const std::shared_ptr<const Frame>& frame) {
-    try{return p_->render(frame);}
+Presenter::Result Presenter::render(const std::shared_ptr<const Frame>& frame,double zoom,double panX,double panY) {
+    try{return p_->render(frame,zoom,panX,panY);}
     catch(const std::exception& e){std::string a=e.what();p_->error.assign(a.begin(),a.end());return Result::Failed;}
 }
 unsigned Presenter::bufferCount()const {DXGI_SWAP_CHAIN_DESC1 d{};return SUCCEEDED(p_->chain->GetDesc1(&d))?d.BufferCount:0;}

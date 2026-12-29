@@ -1,4 +1,4 @@
-# Wx Remote Desktop Windows native client V0.1.1
+# Wx Remote Desktop Windows native client V0.1.2
 Experimental native Win32 C++17 client, no Qt/.NET/MFC or third-party DLLs.
 Use Windows 10/11 with Media Foundation (N editions require Media Feature Pack).
 Visual Studio 2026 (v145) or VS 2022 (v143), Desktop development with C++, Windows SDK.
@@ -10,21 +10,28 @@ Host still requires its separately installed FFmpeg.
 
 Start host with an AVC encoder (e.g. h264_nvenc) and initially target 30fps.
 Enter the host IPv4, TCP port (48990 by default) and its 64-hex token; click Connect.
-Click video to give keyboard focus; fit-to-window, left/right/middle click, drag,
-wheel and virtual-key input. Switch focus or disconnect to release keys/buttons.
-Token not persisted, and is cleared from the edit field after Connect.
+Connection settings are stored per Windows user in HKCU; token encrypted with user-scoped
+Windows DPAPI, masked in the UI. Forget token clears its saved value and disables retries.
 Only connect over an explicitly trusted private LAN or encrypted private VPN.
 The existing protocol is NOT encrypted and does NOT authenticate the server.
 Do not expose it to the Internet.
 
-First-pass decoder advertises only AVC; native Microsoft synchronous H.264 decoder,
-CPU NV12-to-BGRA conversion. V0.1.1 presents completed frames through a Direct3D 11
-flip-discard swap chain with three buffers, non-blocking frame-latency gate and
-VSync. Parent window clips its child video canvas. If Direct3D fails, GDI composes
-off-screen and performs one final blit; no black clear of the visible canvas.
-Status identifies the actual GPU/WARP/GDI renderer. Decoder and protocol are unchanged.
-This is not yet an optimized 4K60 decoder. BT.709 limited-range
-conversion assumed. Ordered AUs are never intentionally dropped after stream start;
-latest completed decoded frame replaces older decoded frame in a bounded mailbox.
-No HEVC, zoom/pan, clipboard, full-screen mode, stored credentials or automatic
-reconnect yet. Unverified physical device performance and input.
+Fit resets viewport; +/- zoom from centre; Ctrl+wheel zooms around cursor;
+middle-button drag or Pan toggle drag repositions the view locally. Normal left/right
+mouse movement/clicks and wheel go to the remote. Middle-button is reserved for local pan.
+Click video to give keyboard focus. Switch focus or disconnect to release keys/buttons.
+Reconnect retains the last frame and viewport; automatic retry follows a previously
+established connection loss or eight seconds without a completed frame, up to three attempts. Disconnect or edit connection settings
+to cancel retries. No auto-connect on startup.
+
+V0.1.1 Direct3D11 flip-discard three-buffer swap chain, bounded presentation latency
+and buffered GDI fallback retained. V0.1.2 applies the same viewport transform
+to rendering and input. TCP receive, AVC decode and input send use separate workers.
+Compressed queue limited to eight access units / 32 MiB; overflow drops queued
+dependent frames and waits for a self-contained SPS/PPS/IDR before recreating decoder.
+Latest decoded frame replaces older completed frame. Counters show access units,
+decoded, queued, dropped, input events accepted/packets sent, presented and deferred; VIDEO STALE
+flags no new frame for two seconds, not proof of remote input failure. Input sent
+is socket completion, not server acknowledgement. Renderer remains HWND-thread owned.
+AVC only, CPU NV12-to-BGRA, BT.709 limited-range; no clipboard or fullscreen yet.
+Physical responsiveness and 4K60 performance require testing.

@@ -14,5 +14,7 @@
     <ClInclude Include="..\video\windows\presenter.hpp"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="..\video\frame.hpp"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="..\common\protocol.hpp"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="au_queue.hpp"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="settings.hpp"><Filter>Header Files</Filter></ClInclude>
   </ItemGroup>
 </Project>
