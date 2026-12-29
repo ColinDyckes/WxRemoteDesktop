@@ -11,6 +11,8 @@ jobs:
   fixture:
     runs-on: ubuntu-latest
     steps:
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Generate original AVC test pattern
         run: ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x240:rate=30 -frames:v 60 -c:v libx264 -preset ultrafast -tune zerolatency -g 15 -bf 0 -bsf:v h264_metadata=aud=insert -f h264 fixture.h264
       - uses: actions/upload-artifact@v4
