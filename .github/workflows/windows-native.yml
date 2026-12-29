@@ -1,0 +1,56 @@
+name: Windows native Visual Studio solutions
+on:
+  push:
+    branches: [windows-native]
+  workflow_dispatch:
+env:
+  GIT_DEFAULT_HASH: sha256
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate original AVC test pattern
+        run: ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x240:rate=30 -frames:v 60 -c:v libx264 -preset ultrafast -tune zerolatency -g 15 -bf 0 -bsf:v h264_metadata=aud=insert -f h264 fixture.h264
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avc-fixture
+          path: fixture.h264
+  windows:
+    runs-on: windows-latest
+    needs: fixture
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: microsoft/setup-msbuild@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: avc-fixture
+      - name: Build combined solution Release
+        run: msbuild WxRemoteDesktop.sln /m /p:Configuration=Release /p:Platform=x64
+      - name: Test host and Windows decoder
+        run: |
+          .\build-vs\x64\Release\WxHostDisplayTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-vs\x64\Release\WxVideoTests.exe fixture.h264
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build independent solutions Debug
+        run: |
+          msbuild host\WxRemoteDesktopHost.sln /m /p:Configuration=Debug /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          msbuild windows-client\WxRemoteDesktopClient.sln /m /p:Configuration=Debug /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WxRemoteDesktop-Windows-native-win64
+          path: |
+            build-vs/x64/Release/WxRemoteDesktopHost.exe
+            build-vs/x64/Release/WxRemoteDesktopClient.exe
+          if-no-files-found: error

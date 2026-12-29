@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files"><UniqueIdentifier>{19EB1AE8-71A3-5019-AC3E-5F434FC5F753}</UniqueIdentifier></Filter>
+    <Filter Include="Header Files"><UniqueIdentifier>{FF91D286-2059-5FD4-B369-2D2A7180C3CD}</UniqueIdentifier></Filter>
+    <Filter Include="Resource Files"><UniqueIdentifier>{5E4839E2-2E3E-5E37-A661-AFA7000003F9}</UniqueIdentifier></Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp"><Filter>Source Files</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="config.hpp"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="displays.hpp"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="resource.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="..\common\protocol.hpp"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="..\common\diagnostics.hpp"><Filter>Header Files</Filter></ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="settings.rc"><Filter>Resource Files</Filter></ResourceCompile>
+  </ItemGroup>
+</Project>

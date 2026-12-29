@@ -1,0 +1,27 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "WxRemoteDesktopHost", "WxRemoteDesktopHost.vcxproj", "{DC67013C-4050-5661-AD3F-8B0CA000F2F0}"
+EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "WxHostDisplayTests", "WxHostDisplayTests.vcxproj", "{E4473478-AB5C-5BB3-921B-B68EE7EC1CF4}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{DC67013C-4050-5661-AD3F-8B0CA000F2F0}.Debug|x64.ActiveCfg = Debug|x64
+		{DC67013C-4050-5661-AD3F-8B0CA000F2F0}.Debug|x64.Build.0 = Debug|x64
+		{DC67013C-4050-5661-AD3F-8B0CA000F2F0}.Release|x64.ActiveCfg = Release|x64
+		{DC67013C-4050-5661-AD3F-8B0CA000F2F0}.Release|x64.Build.0 = Release|x64
+		{E4473478-AB5C-5BB3-921B-B68EE7EC1CF4}.Debug|x64.ActiveCfg = Debug|x64
+		{E4473478-AB5C-5BB3-921B-B68EE7EC1CF4}.Debug|x64.Build.0 = Debug|x64
+		{E4473478-AB5C-5BB3-921B-B68EE7EC1CF4}.Release|x64.ActiveCfg = Release|x64
+		{E4473478-AB5C-5BB3-921B-B68EE7EC1CF4}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
