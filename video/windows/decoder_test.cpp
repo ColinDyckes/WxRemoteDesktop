@@ -81,6 +81,26 @@ static void testSettings(){
     if(actual.ip!=s.ip||actual.port!=s.port||actual.token!=s.token)throw std::runtime_error("Settings round trip");
     s.token.clear();if(!saveSettings(s,path.c_str())||!loadSettings(path.c_str()).token.empty())
         throw std::runtime_error("Forget token failed");
+    auto dir=std::filesystem::temp_directory_path()/("wxrd-profiles-"+std::to_string(GetCurrentProcessId()));
+    struct FileCleanup {std::filesystem::path p;~FileCleanup(){std::error_code ec;std::filesystem::remove_all(p,ec);}} files{dir};
+    auto file=dir/"targets.json";
+    Profiles profiles;profiles.lastTarget=L"Workstation";
+    profiles.targets[L"Workstation"]={L"192.0.2.10",L"48990",std::wstring(64,L'a')};
+    profiles.targets[L"Mini PC"]={L"192.0.2.11",L"48991",std::wstring(64,L'b')};
+    if(!saveProfiles(profiles,file))throw std::runtime_error("Save profiles");
+    auto loaded=loadProfiles(file);
+    if(loaded.lastTarget!=profiles.lastTarget||loaded.targets.size()!=2||
+        loaded.targets.at(L"Workstation").token!=std::wstring(64,L'a')||
+        loaded.targets.at(L"Mini PC").token!=std::wstring(64,L'b')||
+        loaded.targets.at(L"Mini PC").port!=L"48991")throw std::runtime_error("Profiles round trip");
+    std::ifstream input(file,std::ios::binary);std::string raw((std::istreambuf_iterator<char>(input)),{});input.close();
+    if(raw.find(std::string(64,'a'))!=std::string::npos||raw.find(std::string(64,'b'))!=std::string::npos)throw std::runtime_error("Plaintext token leaked");
+    loaded.targets.at(L"Mini PC").token.clear();loaded.lastTarget=L"Mini PC";
+    if(!saveProfiles(loaded,file))throw std::runtime_error("Update profile");
+    auto again=loadProfiles(file);
+    if(!again.targets.at(L"Mini PC").token.empty()||again.lastTarget!=L"Mini PC"||
+        again.targets.at(L"Workstation").token!=std::wstring(64,L'a'))throw std::runtime_error("Forget one target");
+    std::cout<<"Named target file, encryption, update and forget passed\n";
     std::cout<<"DPAPI settings round trip and forget passed\n";
 }
 int main(int argc,char** argv) {

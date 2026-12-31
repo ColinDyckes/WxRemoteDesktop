@@ -231,14 +231,17 @@ public:
 };
 
 Session session;
-HWND ipEdit,portEdit,tokenEdit,connectButton,disconnectButton,statusLabel,statsLabel,canvas,panButton,zoomLabel;
+HWND targetLabel,connectButton,disconnectButton,statusLabel,statsLabel,canvas,panButton,zoomLabel;
 HFONT toolbarFont=nullptr;
 UINT windowDpi=96;
 int px(int n){return MulDiv(n,int(windowDpi),96);}
 double zoom=1,panX=0,panY=0;
 bool panMode=false,panning=false,autoReconnect=false,wasReady=false,observedReady=false;
 unsigned retries=0; ULONGLONG retryAt=0; POINT panLast{};
-std::wstring lastEndpoint;
+std::wstring lastEndpoint,targetName;
+client::Settings activeSettings;
+client::Profiles profiles;
+bool profilePending=false,profilesReadable=true;
 uint64_t presents=0,deferrals=0; ULONGLONG lastStatus=0,lastFrameAt=0,firstFrameAt=0;
 std::shared_ptr<const Frame> displayed;
 std::unique_ptr<video::Presenter> presenter;
@@ -367,26 +370,79 @@ HWND control(HWND parent,const wchar_t* cls,const wchar_t* label,DWORD style,int
     auto c=CreateWindowExW(std::wstring(cls)==L"EDIT"?WS_EX_CLIENTEDGE:0,cls,label,WS_CHILD|WS_VISIBLE|style,px(x),px(y),px(w),px(h),parent,reinterpret_cast<HMENU>(INT_PTR(id)),GetModuleHandleW(nullptr),nullptr);
     SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(toolbarFont?toolbarFont:GetStockObject(DEFAULT_GUI_FONT)),TRUE);return c;
 }
+
+struct ConnectForm {std::wstring target;client::Settings settings;HWND combo{},ip{},port{},token{};};
+INT_PTR CALLBACK connectionProc(HWND h,UINT m,WPARAM w,LPARAM l){
+    auto* f=reinterpret_cast<ConnectForm*>(GetWindowLongPtrW(h,DWLP_USER));
+    if(m==WM_INITDIALOG){
+        f=reinterpret_cast<ConnectForm*>(l);SetWindowLongPtrW(h,DWLP_USER,l);
+        control(h,L"STATIC",L"Target Machine",0,16,20,120,22);
+        f->combo=control(h,L"COMBOBOX",L"",CBS_DROPDOWN|CBS_AUTOHSCROLL|WS_VSCROLL|WS_TABSTOP,140,16,295,180,201);
+        SendMessageW(f->combo,CB_LIMITTEXT,128,0);
+        for(auto& item:profiles.targets)SendMessageW(f->combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(item.first.c_str()));
+        SetWindowTextW(f->combo,f->target.c_str());
+        control(h,L"STATIC",L"Host IPv4",0,16,55,120,22);
+        f->ip=control(h,L"EDIT",f->settings.ip.c_str(),ES_AUTOHSCROLL|WS_TABSTOP,140,51,295,26);
+        control(h,L"STATIC",L"Port",0,16,90,120,22);
+        f->port=control(h,L"EDIT",f->settings.port.c_str(),ES_NUMBER|WS_TABSTOP,140,86,295,26);
+        control(h,L"STATIC",L"Pairing token",0,16,125,120,22);
+        f->token=control(h,L"EDIT",f->settings.token.c_str(),ES_PASSWORD|ES_AUTOHSCROLL|WS_TABSTOP,140,121,295,26);
+        SendMessageW(f->token,EM_SETLIMITTEXT,64,0);
+        control(h,L"BUTTON",L"Cancel",BS_PUSHBUTTON|WS_TABSTOP,235,165,95,28,IDCANCEL);
+        control(h,L"BUTTON",L"Connect",BS_DEFPUSHBUTTON|WS_TABSTOP,340,165,95,28,IDOK);
+        // Match the Android dialog's field order; native sizing uses the current DPI.
+        RECT parent{};GetWindowRect(GetParent(h),&parent);
+        SetWindowPos(h,nullptr,parent.left+(parent.right-parent.left-px(465))/2,parent.top+(parent.bottom-parent.top-px(250))/2,px(465),px(250),SWP_NOZORDER);
+        SendMessageW(h,DM_SETDEFID,IDOK,0);SetFocus(f->combo);return FALSE;
+    }
+    if(m==WM_COMMAND&&f){
+        if(LOWORD(w)==201&&HIWORD(w)==CBN_SELCHANGE){
+            int i=int(SendMessageW(f->combo,CB_GETCURSEL,0,0));
+            if(i>=0){wchar_t name[129]{};SendMessageW(f->combo,CB_GETLBTEXT,i,reinterpret_cast<LPARAM>(name));
+                auto it=profiles.targets.find(name);if(it!=profiles.targets.end()){SetWindowTextW(f->ip,it->second.ip.c_str());SetWindowTextW(f->port,it->second.port.c_str());SetWindowTextW(f->token,it->second.token.c_str());}}
+            return TRUE;
+        }
+        if(LOWORD(w)==IDCANCEL){EndDialog(h,IDCANCEL);return TRUE;}
+        if(LOWORD(w)==IDOK){
+            auto name=readText(f->combo),ip=readText(f->ip),p=readText(f->port),token=readText(f->token);
+            auto first=name.find_first_not_of(L" \t");if(first!=std::wstring::npos)name=name.substr(first,name.find_last_not_of(L" \t")-first+1);else name.clear();
+            sockaddr_in address{};int port=0;size_t end=0;try{port=std::stoi(p,&end);}catch(...){}
+            if(name.empty()||std::any_of(name.begin(),name.end(),[](wchar_t c){return c<32;})||InetPtonW(AF_INET,ip.c_str(),&address.sin_addr)!=1||end!=p.size()||port<1||port>65535||token.size()!=64||
+                !std::all_of(token.begin(),token.end(),[](wchar_t c){return (c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f')||(c>=L'A'&&c<=L'F');})){
+                MessageBoxW(h,L"Enter a target name, IPv4 address, valid port and 64-hex pairing token.",L"Connect",MB_OK|MB_ICONERROR);return TRUE;}
+            f->target=std::move(name);f->settings={std::move(ip),std::move(p),std::move(token)};EndDialog(h,IDOK);return TRUE;
+        }
+    }
+    if(m==WM_CLOSE){EndDialog(h,IDCANCEL);return TRUE;}return FALSE;
+}
+bool showConnection(HWND owner){
+    ConnectForm f{targetName,activeSettings};
+    struct alignas(DWORD) Template {DLGTEMPLATE dialog;WORD menu,windowClass;wchar_t title[19];};
+    Template t{{WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME,0,0,0,0,300,150},0,0,L"Connect to Windows"};
+    if(DialogBoxIndirectParamW(GetModuleHandleW(nullptr),&t.dialog,owner,connectionProc,reinterpret_cast<LPARAM>(&f))!=IDOK)return false;
+    targetName=std::move(f.target);activeSettings=std::move(f.settings);SetWindowTextW(targetLabel,targetName.c_str());profilePending=true;return true;
+}
+bool persistActive(){
+    if(!profilesReadable)return false;
+    auto next=profiles;next.lastTarget=targetName;next.targets[targetName]=activeSettings;
+    try{if(!client::saveProfiles(next,client::profilePath()))return false;}catch(...){return false;}
+    profiles=std::move(next);return true;
+}
 bool doConnect(HWND h,bool automatic=false) {
     try {
-        auto p=readText(portEdit);size_t end=0;int port=std::stoi(p,&end);
-        auto secret=readText(tokenEdit);
+        auto p=activeSettings.port;size_t end=0;int port=std::stoi(p,&end);
+        auto secret=activeSettings.token;
         if(end!=p.size()||port<1||port>65535||secret.size()!=64||
             !std::all_of(secret.begin(),secret.end(),[](wchar_t c){return (c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f')||(c>=L'A'&&c<=L'F');}))
             throw std::runtime_error("Enter a valid port and the 64-hex pairing token.");
         std::string token;for(auto c:secret)token.push_back(char(towlower(c)));
         SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));
-        auto ip=readText(ipEdit);
+        auto ip=activeSettings.ip;
         sockaddr_in address{};if(InetPtonW(AF_INET,ip.c_str(),&address.sin_addr)!=1)
             throw std::runtime_error("Enter a numeric IPv4 address.");
         auto endpoint=ip+L":"+p;
         if(!lastEndpoint.empty()&&endpoint!=lastEndpoint){displayed.reset();zoom=1;panX=panY=0;InvalidateRect(canvas,nullptr,FALSE);}
         lastEndpoint=endpoint;
-        if(!automatic){
-            auto savedToken=readText(tokenEdit);
-            if(!client::saveSettings({ip,p,savedToken}))MessageBoxW(h,L"Unable to save connection settings.",L"Settings",MB_OK|MB_ICONWARNING);
-            SecureZeroMemory(savedToken.data(),savedToken.size()*sizeof(wchar_t));
-        }
         releaseInput();
         if(!presenter&&!gdiFallback){
             try{presenter=std::make_unique<video::Presenter>(canvas);rendererStatus=std::wstring(presenter->backend())+L" / "+presenter->adapterName();bufferedPaint.reset();}
@@ -402,17 +458,12 @@ LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     case WM_CREATE:{
         windowDpi=GetDpiForWindow(h);
         toolbarFont=CreateFontW(-px(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Segoe UI");
-        auto saved=client::loadSettings();
-        control(h,L"STATIC",L"Host IPv4",0,10,11,68,20);
-        ipEdit=control(h,L"EDIT",saved.ip.c_str(),ES_AUTOHSCROLL|WS_TABSTOP,80,8,146,26);
-        control(h,L"STATIC",L"Port",0,236,11,36,20);
-        portEdit=control(h,L"EDIT",saved.port.c_str(),ES_NUMBER|WS_TABSTOP,276,8,66,26);
-        control(h,L"STATIC",L"Token",0,352,11,50,20);
-        tokenEdit=control(h,L"EDIT",saved.token.c_str(),ES_PASSWORD|ES_AUTOHSCROLL|WS_TABSTOP,405,8,198,26);
-        SendMessageW(tokenEdit,EM_SETLIMITTEXT,64,0);
-        connectButton=control(h,L"BUTTON",L"Connect",BS_PUSHBUTTON|WS_TABSTOP,613,8,96,26,Connect);
-        disconnectButton=control(h,L"BUTTON",L"Disconnect",BS_PUSHBUTTON|WS_TABSTOP,719,8,106,26,Disconnect);
-        if(!saved.token.empty())SecureZeroMemory(saved.token.data(),saved.token.size()*sizeof(wchar_t));
+        try{profiles=client::loadProfiles(client::profilePath());targetName=profiles.lastTarget;
+            auto it=profiles.targets.find(targetName);if(it!=profiles.targets.end())activeSettings=it->second;
+        }catch(...){profilesReadable=false;MessageBoxW(h,L"Saved targets could not be read; file will not be overwritten.",L"Settings",MB_OK|MB_ICONWARNING);}
+        connectButton=control(h,L"BUTTON",L"Connect",BS_PUSHBUTTON|WS_TABSTOP,10,8,106,26,Connect);
+        disconnectButton=control(h,L"BUTTON",L"Disconnect",BS_PUSHBUTTON|WS_TABSTOP,126,8,106,26,Disconnect);
+        targetLabel=control(h,L"STATIC",targetName.c_str(),SS_LEFT,246,11,550,22);
         control(h,L"BUTTON",L"Reconnect",BS_PUSHBUTTON|WS_TABSTOP,10,40,106,26,Reconnect);
         control(h,L"BUTTON",L"Fit",BS_PUSHBUTTON|WS_TABSTOP,126,40,55,26,Fit);
         control(h,L"BUTTON",L"-",BS_PUSHBUTTON|WS_TABSTOP,191,40,38,26,ZoomOut);
@@ -420,7 +471,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l) {
         zoomLabel=control(h,L"STATIC",L"100%",0,287,44,65,20);
         panButton=control(h,L"BUTTON",L"Pan",BS_AUTOCHECKBOX|BS_PUSHLIKE|WS_TABSTOP,360,40,65,26,Pan);
         control(h,L"BUTTON",L"Forget token",BS_PUSHBUTTON|WS_TABSTOP,435,40,116,26,Forget);
-        statusLabel=control(h,L"STATIC",L"Trusted LAN / encrypted private VPN only. Enter the host IP and token.",SS_LEFT,10,73,820,22);
+        statusLabel=control(h,L"STATIC",L"Trusted LAN / encrypted private VPN only. Select Connect to choose a target machine.",SS_LEFT,10,73,820,22);
         statsLabel=control(h,L"STATIC",L"",SS_LEFT,10,95,820,22);
         canvas=control(h,L"WxRDVideo",L"",WS_TABSTOP|WS_CLIPSIBLINGS,0,121,800,500);
         SetTimer(h,1,16,nullptr);return 0;}
@@ -429,20 +480,25 @@ LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     case WM_SIZE:
         if(canvas){MoveWindow(canvas,0,px(121),LOWORD(l),std::max(0,int(HIWORD(l))-px(121)),TRUE);MoveWindow(statusLabel,px(10),px(73),std::max(0,int(LOWORD(l))-px(20)),px(22),TRUE);MoveWindow(statsLabel,px(10),px(95),std::max(0,int(LOWORD(l))-px(20)),px(22),TRUE);}return 0;
     case WM_COMMAND:
-        if(HIWORD(w)==EN_CHANGE&&(reinterpret_cast<HWND>(l)==ipEdit||reinterpret_cast<HWND>(l)==portEdit||reinterpret_cast<HWND>(l)==tokenEdit)){
-            autoReconnect=false;retryAt=0;return 0;
+        if(LOWORD(w)==Connect&&!session.active()){
+            bool retry=autoReconnect;autoReconnect=false;if(showConnection(h)){retryAt=0;retries=0;doConnect(h);}else autoReconnect=retry;
         }
-        if(LOWORD(w)==Connect&&!session.active()){autoReconnect=false;retryAt=0;retries=0;doConnect(h);}
-        if(LOWORD(w)==Reconnect){autoReconnect=false;retryAt=0;retries=0;doConnect(h);}
+        if(LOWORD(w)==Reconnect){autoReconnect=false;retryAt=0;retries=0;if(!activeSettings.token.empty()||showConnection(h))doConnect(h);}
         if(LOWORD(w)==Fit){zoom=1;panX=panY=0;InvalidateRect(canvas,nullptr,FALSE);SetFocus(canvas);}
         if(LOWORD(w)==ZoomOut){zoomCentre(1/1.2);SetFocus(canvas);}
         if(LOWORD(w)==ZoomIn){zoomCentre(1.2);SetFocus(canvas);}
         if(LOWORD(w)==Pan){releaseInput();panMode=SendMessageW(panButton,BM_GETCHECK,0,0)==BST_CHECKED;SetFocus(canvas);}
-        if(LOWORD(w)==Forget){autoReconnect=false;retryAt=0;SetWindowTextW(tokenEdit,L"");if(!client::saveSettings({readText(ipEdit),readText(portEdit),L""}))MessageBoxW(h,L"Unable to clear saved token.",L"Settings",MB_OK|MB_ICONWARNING);}
+        if(LOWORD(w)==Forget){autoReconnect=false;retryAt=0;profilePending=false;activeSettings.token.clear();if(!targetName.empty()){
+            bool ok=persistActive();auto legacy=client::loadSettings();
+            if(legacy.ip==activeSettings.ip&&legacy.port==activeSettings.port&&!legacy.token.empty()){legacy.token.clear();ok=client::saveSettings(legacy)&&ok;}
+            if(!ok)MessageBoxW(h,L"Unable to clear saved token.",L"Settings",MB_OK|MB_ICONWARNING);
+        }}
         if(LOWORD(w)==Disconnect){autoReconnect=false;retryAt=0;releaseInput();session.close();displayed.reset();InvalidateRect(canvas,nullptr,FALSE);}
         return 0;
     case WM_TIMER:{
-        if(session.ready()&&!observedReady){observedReady=true;lastFrameAt=GetTickCount64();}
+        if(session.ready()&&!observedReady){observedReady=true;lastFrameAt=GetTickCount64();
+            if(profilePending){profilePending=false;if(!persistActive())MessageBoxW(h,L"Connected, but unable to save target settings.",L"Settings",MB_OK|MB_ICONWARNING);}
+        }
         if(session.ready()&&session.frame()){wasReady=true;if(!firstFrameAt)firstFrameAt=GetTickCount64();if(GetTickCount64()-firstFrameAt>=10000)retries=0;}
         if(autoReconnect&&!session.active()){
             if(wasReady||session.everReady()){wasReady=false;retryAt=retryAt?retryAt:GetTickCount64()+1500;}
@@ -476,7 +532,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     WNDCLASSW vc{};vc.hInstance=instance;vc.lpfnWndProc=canvasProc;vc.lpszClassName=L"WxRDVideo";vc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     WNDCLASSW wc{};wc.hInstance=instance;wc.lpfnWndProc=windowProc;wc.lpszClassName=L"WxRDClient";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_BTNFACE+1);
     if(!RegisterClassW(&vc)||!RegisterClassW(&wc)){WSACleanup();return 2;}
-    HWND h=CreateWindowW(wc.lpszClassName,L"Wx Remote Desktop - Windows Client 0.1.3",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1100,750,nullptr,nullptr,instance,nullptr);
+    HWND h=CreateWindowW(wc.lpszClassName,L"Wx Remote Desktop - Windows Client 0.1.4",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1100,750,nullptr,nullptr,instance,nullptr);
     if(!h){WSACleanup();return 3;}
     RECT initial{};GetWindowRect(h,&initial);
     if(initial.right-initial.left<px(900))SetWindowPos(h,nullptr,0,0,px(1100),px(750),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);

@@ -1,4 +1,4 @@
-# Wx Remote Desktop Windows native client V0.1.3
+# Wx Remote Desktop Windows native client V0.1.4
 Experimental native Win32 C++17 client, no Qt/.NET/MFC or third-party DLLs.
 Use Windows 10/11 with Media Foundation (N editions require Media Feature Pack).
 Visual Studio 2026 (v145) or VS 2022 (v143), Desktop development with C++, Windows SDK.
@@ -9,9 +9,11 @@ Static runtime in both configurations. No CMake or FFmpeg required on the client
 Host still requires its separately installed FFmpeg.
 
 Start host with an AVC encoder (e.g. h264_nvenc) and initially target 30fps.
+Click Connect to open the modal dialog. Type a new Target Machine name or choose a saved target.
 Enter the host IPv4, TCP port (48990 by default) and its 64-hex token; click Connect.
-Connection settings are stored per Windows user in HKCU; token encrypted with user-scoped
-Windows DPAPI, masked in the UI. Forget token clears its saved value and disables retries.
+After successful pairing, the selected target is saved in %LOCALAPPDATA%/WxRemoteDesktop/WxRemoteDesktopTargets.json.
+Previous HKCU settings are imported on first use. Tokens are encrypted with user-scoped Windows DPAPI and masked.
+Forget token clears the selected target token and disables retries.
 Only connect over an explicitly trusted private LAN or encrypted private VPN.
 The existing protocol is NOT encrypted and does NOT authenticate the server.
 Do not expose it to the Internet.
