@@ -26,7 +26,8 @@
 #include <QMessageAuthenticationCode>
 #include <QRegularExpression>
 #include <QSettings>
-#include <QComboBox>
+#include "target_picker.hpp"
+#include "target_profiles.hpp"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
@@ -502,7 +503,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
     int recoveryAttempts_=0; QTimer recoveryTimer_; RecoveryBudget overloadBudget_;
     QString target_;
     QJsonObject profiles_;
-    bool profilePending_=false,profilesReadable_=true;
+    bool profilePending_=false,profilesReadable_=true,profileSaveFailed_=false;
     QString settingsPath(){return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)+"/WxRemoteDesktopTargets.json";}
     QString cryptPairing(const char* method,const QString& value){
         auto j=QJniObject::fromString(value);return QJniObject::callStaticObjectMethod(
@@ -512,39 +513,30 @@ class RemoteWindow : public WxWidgets::AppWindow {
         savedToken_=cryptPairing("wxUnprotectPairing",o.value("protectedToken").toString()).toLatin1();
     }
     void loadSettings(){
-        QFile f(settingsPath());
-        if(!f.exists())f.setFileName(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)+"/WxRemoteDesktop.json");
-        if(!f.exists()){host_=QSettings().value("host").toString();target_=host_;return;}
-        if(!f.open(QIODevice::ReadOnly)||f.size()>1024*1024){profilesReadable_=false;return;}
-        QJsonParseError parse;auto doc=QJsonDocument::fromJson(f.readAll(),&parse);
-        if(parse.error!=QJsonParseError::NoError||!doc.isObject()){profilesReadable_=false;return;}
-        auto o=doc.object();allowHevc_=o.value("allowHevc").toBool(true);nativeEngine_=o.value("nativeEngine").toBool(true);
-        if(o.contains("profileCount")){
-            target_=o.value("lastTarget").toString();bool valid=false;int count=o.value("profileCount").toString().toInt(&valid);
-            if(!valid||count<0||count>256){profilesReadable_=false;return;}
-            for(int i=0;i<count;++i){auto key=QString("profile.%1.").arg(i);auto name=o.value(key+"name").toString();
-                if(name.isEmpty()||name.size()>128||profiles_.contains(name)){profilesReadable_=false;return;}
-                profiles_.insert(name,QJsonObject{{"hostAddress",o.value(key+"hostAddress")},{"port",o.value(key+"port").toString().toInt()},{"protectedToken",o.value(key+"protectedToken")}});
-            }
-            if(profiles_.contains(target_))loadProfile(profiles_.value(target_).toObject());
-            else if(count)profilesReadable_=false;
-        }else if(o.contains("hostAddress")){
-            loadProfile(o);target_=host_;if(!target_.isEmpty())profiles_.insert(target_,QJsonObject{{"hostAddress",host_},{"port",port_},{"protectedToken",o.value("protectedToken")}});
-        }else profilesReadable_=false;
+        auto path=settingsPath();
+        if(!QFile::exists(path))path=QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)+"/WxRemoteDesktop.json";
+        if(!QFile::exists(path)){host_=QSettings().value("host").toString();target_=host_;writeLog("Target settings: no saved file");return;}
+        TargetProfiles loaded;
+        if(!loaded.load(path,int(port))){profilesReadable_=false;writeLog("Target settings: unreadable; original preserved");return;}
+        profiles_=loaded.entries;target_=loaded.lastTarget;allowHevc_=loaded.allowHevc;nativeEngine_=loaded.nativeEngine;
+        if(profiles_.contains(target_))loadProfile(profiles_.value(target_).toObject());
+        writeLog(QString("Target settings: loaded %1 profile(s)").arg(profiles_.size()));
     }
     bool saveSettings(){
+        if(!profilesReadable_){writeLog("Target settings: save blocked by unreadable source file");return false;}
+        if(target_.isEmpty()){writeLog("Target settings: save blocked by missing target name");return false;}
         auto protectedToken=cryptPairing("wxProtectPairing",QString::fromLatin1(savedToken_));
-        if(!profilesReadable_||target_.isEmpty()||protectedToken.isEmpty())return false;
-        auto next=profiles_;next.insert(target_,QJsonObject{{"hostAddress",host_},{"port",port_},{"protectedToken",protectedToken}});
-        QDir().mkpath(QFileInfo(settingsPath()).absolutePath());QSaveFile f(settingsPath());
-        if(!f.open(QIODevice::WriteOnly))return false;f.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner);
-        if(next.size()>256)return false;
-        QJsonObject doc{{"lastTarget",target_},{"profileCount",QString::number(next.size())},{"allowHevc",allowHevc_},{"nativeEngine",nativeEngine_}};
-        int i=0;for(auto it=next.constBegin();it!=next.constEnd();++it){auto key=QString("profile.%1.").arg(i++);auto o=it.value().toObject();
-            doc.insert(key+"name",it.key());doc.insert(key+"hostAddress",o.value("hostAddress"));doc.insert(key+"port",QString::number(o.value("port").toInt(int(port))));doc.insert(key+"protectedToken",o.value("protectedToken"));}
-        auto data=QJsonDocument(doc).toJson();
-        if(f.write(data)!=data.size()||!f.commit())return false;
-        profiles_=next;return true;
+        if(protectedToken.isEmpty()){writeLog("Target settings: Keystore protection failed");return false;}
+        TargetProfiles next;next.entries=profiles_;
+        next.entries.insert(target_,QJsonObject{{"hostAddress",host_},{"port",port_},{"protectedToken",protectedToken}});
+        next.lastTarget=target_;next.allowHevc=allowHevc_;next.nativeEngine=nativeEngine_;
+        if(!next.save(settingsPath(),int(port))){writeLog("Target settings: file write or commit failed");return false;}
+        profiles_=next.entries;return true;
+    }
+    void persistTarget(){
+        profileSaveFailed_=!saveSettings();
+        writeLog(profileSaveFailed_?QString("Target settings: save failed; %1 existing profile(s)").arg(profiles_.size()):
+            QString("Target settings: saved successfully; %1 profile(s)").arg(profiles_.size()));
     }
     template<class F> void onNetwork(F&& fn){
         QMetaObject::invokeMethod(network_,std::forward<F>(fn),Qt::QueuedConnection);
@@ -590,7 +582,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         w_=w;h_=h;fps_=f;lastFrames_=0;decodeStart_=monotonicMs();
         writeLog(QString("Stream header: %1x%2 %3 fps %4").arg(w).arg(h).arg(f).arg(hevc?"HEVC":"AVC"));
         phase_=Frames;view_->setFocus();status("Waiting for first video frame...");
-        if(profilePending_){profilePending_=false;if(!saveSettings())status("Connected; could not save target settings");}
+        if(profilePending_){profilePending_=false;persistTarget();if(profileSaveFailed_)status("Connected; could not save target settings");}
         onNetwork([n=network_,id]{n->beginFrames(id);});
     }
 
@@ -638,7 +630,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
     void openLog(){
         auto dir=QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));dir.mkpath("logs");dir.cd("logs");
         logPath_=dir.filePath("WxRemoteDesktop_"+QDateTime::currentDateTimeUtc().toString("yyyyMMdd_HHmmss_zzz")+".log");
-        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.11 started");
+        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.12 started");
     }
     void diagnosticAction(bool exportFiles){
         log_.flush();sampleDiagnostics();
@@ -673,7 +665,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         auto rate=[&](uint64_t n,uint64_t old){return double(n>=old?n-old:n)*1000.0/double(std::max<int64_t>(1,now-previousSample_));};
         auto state=phase_==Idle?"idle":phase_==Nonce?"pairing":phase_==Header?"waiting for header":background_?"background":
             clientStall(now-decodeStart_,networkStats_.bytes.age(now),networkStats_.frames.age(now),d.submitted.age(now),d.output.age(now),view_->textureUpdates.age(now),view_->presented.age(now));
-        lastSummary_=QString("Wx Remote Desktop 0.1.11 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
+        lastSummary_=QString("Wx Remote Desktop 0.1.12 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
             .arg(state).arg(w_).arg(h_).arg(fps_).arg(hevc_?"HEVC":"AVC").arg(d.codecName())
             .arg(rate(rx,prevRx_),0,'f',1).arg(rate(bytes,prevBytes_)*8/1000000.0,0,'f',2)
             .arg(rate(submitted,prevSubmitted_),0,'f',1).arg(rate(decoded,prevDecoded_),0,'f',1)
@@ -729,7 +721,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
     void connectionFailure(QString why){if(recovering_)scheduleRecovery(why);else finish(why);}
     void decoderFailure(QString why){
         writeLog("Decoder failure: "+why+" "+view_->decoder.errorText());
-        if(hevc_&&allowHevc_){allowHevc_=false;if(!profilePending_)saveSettings();finish("H.265 failed; retrying H.264");
+        if(hevc_&&allowHevc_){allowHevc_=false;if(!profilePending_)persistTarget();finish("H.265 failed; retrying H.264");
             if(recovering_)scheduleRecovery("H.265 failed");else QTimer::singleShot(500,this,[this]{startConnection();});}
         else connectionFailure(why);
     }
@@ -741,21 +733,24 @@ class RemoteWindow : public WxWidgets::AppWindow {
     }
     void connectDialog(){
         auto* form=new WxWidgets::Form(*layers,"Connect to Windows","Connect");
-        auto* target=new QComboBox;target->setEditable(true);target->setInsertPolicy(QComboBox::NoInsert);target->addItems(profiles_.keys());target->setEditText(target_);target->lineEdit()->setMaxLength(128);target->lineEdit()->setProperty("wxKeepOpenOnReturn",true);
+        auto* target=new TargetPicker(target_,profiles_.keys(),[form](QAbstractButton* button){form->acceptTouch(button);});
+        target->changedLayout=[form]{form->refreshForm();};
+        if(!profilesReadable_)form->showError("Saved settings could not be read; the file will not be overwritten.");
+        else if(profileSaveFailed_)form->showError("Last connection settings could not be saved.");
         auto* host=new QLineEdit(host_);host->setPlaceholderText("Windows LAN / VPN IPv4 address");
         auto* token=new QLineEdit(QString::fromLatin1(savedToken_));token->setPlaceholderText("64-character pairing token");token->setEchoMode(QLineEdit::Password);
         auto* portField=new QSpinBox;portField->setRange(1,65535);portField->setValue(port_);
         auto* hevcField=new QCheckBox("Prefer hardware H.265 when available");hevcField->setChecked(allowHevc_);
         auto* engineField=new QCheckBox("Native Wx Player EGL renderer");engineField->setChecked(nativeEngine_);
         form->rows->addRow("Target Machine",target);form->rows->addRow("Host IPv4",host);form->rows->addRow("Port",portField);form->rows->addRow("Pairing token",token);form->rows->addRow("",hevcField);form->rows->addRow("",engineField);
-        auto selectProfile=[this,target,host,token,portField]{
-            auto o=profiles_.value(target->currentText()).toObject();if(o.isEmpty())return;
+        target->selected=[this,host,token,portField](const QString& name){
+            auto o=profiles_.value(name).toObject();if(o.isEmpty())return;
             host->setText(o.value("hostAddress").toString());portField->setValue(o.value("port").toInt(int(port)));
             token->setText(cryptPairing("wxUnprotectPairing",o.value("protectedToken").toString()));
         };
-        connect(target,&QComboBox::activated,form,[selectProfile](int){selectProfile();});
+        target->newTarget=[host,token,portField]{host->clear();token->clear();portField->setValue(int(port));};
         form->validate=[form,target,host,token]{
-            if(target->currentText().trimmed().isEmpty()||target->currentText().contains(QRegularExpression("[\\x00-\\x1f]"))){form->showError("Enter a target machine name.");return false;}
+            if(target->text().trimmed().isEmpty()||target->text().contains(QRegularExpression("[\\x00-\\x1f]"))){form->showError("Enter a target machine name.");return false;}
             QHostAddress a;
             if(!a.setAddress(host->text().trimmed())||a.protocol()!=QAbstractSocket::IPv4Protocol||!QRegularExpression("^[0-9a-fA-F]{64}$").match(token->text().trimmed()).hasMatch()){
                 form->showError("Enter an IPv4 address and the host's 64-character hexadecimal token.");return false;
@@ -763,14 +758,14 @@ class RemoteWindow : public WxWidgets::AppWindow {
         };
         form->open([this,target,host,token,portField,hevcField,engineField](bool ok){
             if(!ok)return;
-            target_=target->currentText().trimmed();host_=host->text().trimmed();port_=portField->value();allowHevc_=hevcField->isChecked();nativeEngine_=engineField->isChecked();
+            target_=target->text().trimmed();host_=host->text().trimmed();port_=portField->value();allowHevc_=hevcField->isChecked();nativeEngine_=engineField->isChecked();
             savedToken_=token->text().trimmed().toLower().toLatin1();token->clear();
             profilePending_=true;
             startConnection();
         });
     }
 public:
-    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.11",10000,Body::OwnScrollBars){
+    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.12",10000,Body::OwnScrollBars){
         content->setContentsMargins(0,0,0,0);content->setSpacing(0);
         view_=new VideoView;content->addWidget(view_,1);status_=new QLabel("Start the Windows host, then Connect.");
         status_->setMargin(5);content->addWidget(status_);
@@ -848,7 +843,7 @@ public:
             if(!rendererError.isEmpty()){writeLog("Native renderer error: "+rendererError);connectionFailure(rendererError);return;}
             auto error=view_->decoder.errorText();if(!error.isEmpty()){decoderFailure(error);return;}
             uint64_t count=view_->decoder.rendered.load();
-            status(QString("%1 × %2 | host %3 fps | decoded %4 fps | %5").arg(w_).arg(h_).arg(fps_).arg(count-lastFrames_).arg(hevc_?"H.265":"H.264"));
+            status(QString("%1 × %2 | host %3 fps | decoded %4 fps | %5").arg(w_).arg(h_).arg(fps_).arg(count-lastFrames_).arg(hevc_?"H.265":"H.264")+(profileSaveFailed_?" | Target settings not saved":""));
             lastFrames_=count;
         });timer_.start(1000);
     }
