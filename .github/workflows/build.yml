@@ -70,6 +70,10 @@ jobs:
         run: |
           javac -d build-java-test android-client/android/src/com/colindyckes/wxwidgets/CanvasPlacement.java tests/java/CanvasPlacementTest.java
           java -cp build-java-test com.colindyckes.wxwidgets.CanvasPlacementTest
+      - name: Install desktop Qt test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglvnd-dev libxkbcommon-x11-0
       - name: Test network receiver and target profiles (desktop Qt)
         run: |
           cmake -S tests/qt_network -B build-network-test -G Ninja -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/Qt/6.8.3/gcc_64"
