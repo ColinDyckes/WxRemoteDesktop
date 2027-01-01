@@ -1,4 +1,4 @@
-// Wx Remote Desktop 0.1.4 -- interactive Windows host, trusted LAN or VPN only.
+// Wx Remote Desktop 0.1.5 -- interactive Windows host, trusted LAN or VPN only.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
@@ -25,12 +25,16 @@
 #include "displays.hpp"
 #include "desktop.hpp"
 #include "recovery.hpp"
+#include "power.hpp"
 #include <wincrypt.h>
 #include "resource.h"
 
 #pragma comment(lib,"ws2_32.lib")
 #pragma comment(lib,"bcrypt.lib")
 using namespace wxrd;
+static_assert(power::continuous==static_cast<uint32_t>(ES_CONTINUOUS));
+static_assert(power::displayRequired==static_cast<uint32_t>(ES_DISPLAY_REQUIRED));
+static_assert(power::systemRequired==static_cast<uint32_t>(ES_SYSTEM_REQUIRED));
 using Digest=std::array<uint8_t,32>;
 struct Handle {
     HANDLE h=nullptr;
@@ -337,7 +341,7 @@ int wmain(int argc,wchar_t** argv) {
     logName<<L"WxRemoteDesktopHost_"<<std::setfill(L'0')<<std::setw(4)<<stamp.wYear<<std::setw(2)<<stamp.wMonth<<std::setw(2)<<stamp.wDay<<L"_"<<std::setw(2)<<stamp.wHour<<std::setw(2)<<stamp.wMinute<<std::setw(2)<<stamp.wSecond<<L"_"<<std::setw(3)<<stamp.wMilliseconds<<L".log";
     auto logDir=dir/L"logs";std::error_code logEc;std::filesystem::create_directories(logDir,logEc);
     HostLog log(logDir/logName.str());std::wcout<<L"Diagnostics: "<<(logDir/logName.str()).wstring()<<std::endl;
-    log.write("Host 0.1.4 started; target fps="+(requested?std::to_string(requested):"auto")+" Mbps="+std::to_string(mbps)+" port="+std::to_string(listenPort));
+    log.write("Host 0.1.5 started; target fps="+(requested?std::to_string(requested):"auto")+" Mbps="+std::to_string(mbps)+" port="+std::to_string(listenPort));
 
     auto initial=displays::select(monitors,v[L"monitor"]);
     log.write("Selected "+utf8(displays::label(*initial)));
@@ -347,7 +351,7 @@ int wmain(int argc,wchar_t** argv) {
     if(InetPtonW(AF_INET,v[L"bindAddress"].c_str(),&addr.sin_addr)!=1||addr.sin_addr.s_addr==INADDR_ANY){std::cerr<<"Explicit local interface IPv4 address required.\n";return 2;}
     BOOL exclusive=TRUE;setsockopt(server.s,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<char*>(&exclusive),sizeof(exclusive));
     if(bind(server.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))||listen(server.s,SOMAXCONN)){std::cerr<<"Bind/listen error "<<WSAGetLastError()<<"\n";return 1;}
-    std::cout<<"Wx Remote Desktop 0.1.4 | "<<utf8(displays::label(*initial))<<" | effective "<<displays::rate(*initial,requested)<<" fps | port "<<listenPort
+    std::cout<<"Wx Remote Desktop 0.1.5 | "<<utf8(displays::label(*initial))<<" | effective "<<displays::rate(*initial,requested)<<" fps | port "<<listenPort
         <<"\nPersistent pairing token (enter on Android): "<<token<<"\nTrusted LAN or VPN only; stream and input are NOT encrypted by this protocol.\n"<<std::flush;
     uint64_t session=0;
     auto lastDesktop=desktop::inspect();
@@ -369,6 +373,16 @@ int wmain(int argc,wchar_t** argv) {
         uint8_t caps[4]{};if(!readAll(client.s,caps,4))continue;auto capabilities=get(caps);
         if(!(capabilities&avcCapability)||(capabilities&~(avcCapability|hevcCapability)))continue;
         log.write("Authenticated client accepted; session "+std::to_string(++session));
+        // Only a successfully authenticated, protocol-compatible client may
+        // wake the display. The scope includes all probe and streaming exits.
+        power::SessionRequest powerRequest(
+            [](uint32_t flags){return static_cast<uint32_t>(SetThreadExecutionState(static_cast<EXECUTION_STATE>(flags)));},
+            [&log](const char* message){log.write(message);});
+        if(powerRequest.request()){
+            // Give the GPU/display topology time to settle before querying DXGI.
+            for(int waited=0;waited<power::initialWakeDelayMs&&!peerClosed(client.s);waited+=100)Sleep(100);
+        }
+        if(peerClosed(client.s))continue;
         std::vector<std::wstring> choices;
         if(encoder!=L"auto" && (encoder.find(L"hevc_")!=0||(capabilities&hevcCapability)))choices.push_back(encoder);
         if(capabilities&hevcCapability && encoder==L"auto")choices.insert(choices.end(),{L"hevc_qsv",L"hevc_nvenc",L"hevc_amf"});
@@ -423,7 +437,8 @@ int wmain(int argc,wchar_t** argv) {
             }
             if(attempt+1<recovery::startupAttempts&&!peerClosed(client.s)){
                 log.write("Recreating capture after transient failure");
-                Sleep(recovery::retryDelayMs);
+                powerRequest.request(); // Reassert wake before the retry delay.
+                for(int waited=0;waited<recovery::retryDelayMs&&!peerClosed(client.s);waited+=100)Sleep(100);
             }
         }
         if(!selected){log.write("Capture unavailable; closing this client, listener remains ready for reconnect");continue;}

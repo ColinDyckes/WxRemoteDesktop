@@ -38,7 +38,7 @@ jobs:
       - run: ctest --test-dir build-host -C Release --output-on-failure
       - uses: actions/upload-artifact@v4
         with:
-          name: WxRemoteDesktopHost-0.1.4-win64
+          name: WxRemoteDesktopHost-0.1.5-win64
           path: build-host/Release/WxRemoteDesktopHost.exe
           if-no-files-found: error
   android:

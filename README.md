@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.10 / Windows host 0.1.4 proof of concept
+# Wx Remote Desktop — Android 0.1.10 / Windows host 0.1.5 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -51,7 +51,7 @@ to %LOCALAPPDATA%\WxRemoteDesktop\WxRemoteDesktopHost.json. The random 64-hex-di
 token is retained using Windows DPAPI; copy it from the dialog or console.
 Android stores connection settings in app-private JSON with the token encrypted
 using Android Keystore. No YES prompt: a correct HMAC accepts the client.
-Host 0.1.4 requires no Android upgrade from 0.1.8; wire protocol unchanged.
+Host 0.1.5 requires no Android upgrade from 0.1.8; wire protocol unchanged.
 
 Choose auto to probe real capture/encoding output, preferring compatible hardware
 HEVC, then hardware AVC, then libx264. Explicit h264_qsv retains the proven
@@ -72,6 +72,17 @@ closes the connection and records the reason in the host log. The idle listener
 logs desktop/session transitions and remains ready without running FFmpeg.
 Test lock/unlock, display sleep/wake, and reconnect after extended idle time;
 actual Windows DXGI recovery is a device test, not proven by unit tests.
+
+Host 0.1.5 requests Windows display/system execution state only after
+authentication and valid client capabilities. It waits up to 500 ms for the
+display to settle before capture, reasserts the request before the existing
+capture retry, and restores the previous thread execution state on every
+session exit, including a failed probe or disconnect. There is no request
+while idle. API success is not proof that a physically powered-off monitor
+can wake or that DXGI capture will succeed. Explicit user sleep, secure
+desktop capture, login, service operation and encrypted transport are
+outside this release. Test with Windows display timeout and with the monitor
+physically off; inspect Power and Capture diagnostic lines.
 
 ## Android client
 
