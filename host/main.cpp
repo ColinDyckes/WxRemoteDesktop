@@ -1,4 +1,4 @@
-// Wx Remote Desktop 0.1.3 -- interactive Windows host, trusted LAN or VPN only.
+// Wx Remote Desktop 0.1.4 -- interactive Windows host, trusted LAN or VPN only.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
@@ -23,6 +23,8 @@
 #include <locale>
 #include "config.hpp"
 #include "displays.hpp"
+#include "desktop.hpp"
+#include "recovery.hpp"
 #include <wincrypt.h>
 #include "resource.h"
 
@@ -156,19 +158,31 @@ struct Encoder {
     std::thread stderrThread;
     EncoderProgress progress;
     HostLog* log=nullptr;
-    ~Encoder(){stop();if(job.h)TerminateJobObject(job.h,0);if(process.h)WaitForSingleObject(process.h,2000);if(stderrThread.joinable())stderrThread.join();}
+    std::atomic<recovery::CaptureFailure> captureFailure{recovery::CaptureFailure::none};
+    ~Encoder(){finish();}
+    void finish(){stop();if(job.h)TerminateJobObject(job.h,0);if(process.h)WaitForSingleObject(process.h,2000);if(stderrThread.joinable())stderrThread.join();}
+    void errorLine(const std::string& line){
+        if(line.empty()||progress.line(line))return;
+        auto f=recovery::classify(line);
+        if(f!=recovery::CaptureFailure::none){
+            auto expected=recovery::CaptureFailure::none;
+            captureFailure.compare_exchange_strong(expected,f);
+        }
+        if(log)log->write("FFmpeg: "+line);
+    }
     void drainErrors(){
         std::array<char,2048> buffer{};DWORD n=0;std::string line;
         while(ReadFile(errorPipe.h,buffer.data(),DWORD(buffer.size()),&n,nullptr)&&n){
             for(DWORD i=0;i<n;++i){char c=buffer[i];if(c=='\n'||c=='\r'){
-                    if(!line.empty()&&!progress.line(line)&&log)log->write("FFmpeg: "+line);line.clear();
+                    errorLine(line);line.clear();
                 }else if(line.size()<4096)line+=c;}
         }
-        if(!line.empty()&&!progress.line(line)&&log)log->write("FFmpeg: "+line);
+        errorLine(line);
     }
 
     bool start(const std::wstring& ffmpeg,const std::wstring& encoder,int fps,int mbps,int gop,unsigned adapter,unsigned output,HostLog& logger){
         log=&logger;
+        if(!desktop::inspect().interactive){captureFailure=recovery::CaptureFailure::accessDenied;return false;}
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
         Handle writePipe, errorWrite;
         if(!CreatePipe(&readPipe.h,&writePipe.h,&sa,0)) return false;
@@ -188,6 +202,8 @@ struct Encoder {
             L" -an -c:v "+encoder+options+L" -b:v "+rate+L" -maxrate "+rate+L" -bufsize "+std::to_wstring(mbps*1000/fps*2)+L"k -g "+std::to_wstring(gop)+
             L" -bf 0 -bsf:v "+std::wstring(hevc?L"hevc_metadata":L"h264_metadata")+L"=aud=insert -flush_packets 1 -f "+(hevc?L"hevc":L"h264")+L" pipe:1";
         STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;
+        wchar_t targetDesktop[]=L"WinSta0\\Default";
+        si.lpDesktop=targetDesktop;
         si.hStdOutput=writePipe.h;si.hStdError=errorWrite.h;si.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
         PROCESS_INFORMATION pi{};
         job.h=CreateJobObjectW(nullptr,nullptr);
@@ -321,7 +337,7 @@ int wmain(int argc,wchar_t** argv) {
     logName<<L"WxRemoteDesktopHost_"<<std::setfill(L'0')<<std::setw(4)<<stamp.wYear<<std::setw(2)<<stamp.wMonth<<std::setw(2)<<stamp.wDay<<L"_"<<std::setw(2)<<stamp.wHour<<std::setw(2)<<stamp.wMinute<<std::setw(2)<<stamp.wSecond<<L"_"<<std::setw(3)<<stamp.wMilliseconds<<L".log";
     auto logDir=dir/L"logs";std::error_code logEc;std::filesystem::create_directories(logDir,logEc);
     HostLog log(logDir/logName.str());std::wcout<<L"Diagnostics: "<<(logDir/logName.str()).wstring()<<std::endl;
-    log.write("Host 0.1.3 started; target fps="+(requested?std::to_string(requested):"auto")+" Mbps="+std::to_string(mbps)+" port="+std::to_string(listenPort));
+    log.write("Host 0.1.4 started; target fps="+(requested?std::to_string(requested):"auto")+" Mbps="+std::to_string(mbps)+" port="+std::to_string(listenPort));
 
     auto initial=displays::select(monitors,v[L"monitor"]);
     log.write("Selected "+utf8(displays::label(*initial)));
@@ -331,10 +347,18 @@ int wmain(int argc,wchar_t** argv) {
     if(InetPtonW(AF_INET,v[L"bindAddress"].c_str(),&addr.sin_addr)!=1||addr.sin_addr.s_addr==INADDR_ANY){std::cerr<<"Explicit local interface IPv4 address required.\n";return 2;}
     BOOL exclusive=TRUE;setsockopt(server.s,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<char*>(&exclusive),sizeof(exclusive));
     if(bind(server.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))||listen(server.s,SOMAXCONN)){std::cerr<<"Bind/listen error "<<WSAGetLastError()<<"\n";return 1;}
-    std::cout<<"Wx Remote Desktop 0.1.3 | "<<utf8(displays::label(*initial))<<" | effective "<<displays::rate(*initial,requested)<<" fps | port "<<listenPort
+    std::cout<<"Wx Remote Desktop 0.1.4 | "<<utf8(displays::label(*initial))<<" | effective "<<displays::rate(*initial,requested)<<" fps | port "<<listenPort
         <<"\nPersistent pairing token (enter on Android): "<<token<<"\nTrusted LAN or VPN only; stream and input are NOT encrypted by this protocol.\n"<<std::flush;
     uint64_t session=0;
+    auto lastDesktop=desktop::inspect();
+    log.write("Listener ready; "+desktop::describe(lastDesktop));
     for(;;){
+        auto state=desktop::inspect();
+        if(!(state==lastDesktop)){log.write("Desktop state changed; "+desktop::describe(state));lastDesktop=state;}
+        fd_set pending;FD_ZERO(&pending);FD_SET(server.s,&pending);timeval poll{1,0};
+        int ready=select(0,&pending,nullptr,nullptr,&poll);
+        if(ready==0)continue;
+        if(ready==SOCKET_ERROR){log.write("Listener select error "+std::to_string(WSAGetLastError()));break;}
         Socket client;client.s=accept(server.s,nullptr,nullptr);
         if(client.s==INVALID_SOCKET)break;
         DWORD timeout=5000;BOOL on=TRUE;
@@ -345,14 +369,6 @@ int wmain(int argc,wchar_t** argv) {
         uint8_t caps[4]{};if(!readAll(client.s,caps,4))continue;auto capabilities=get(caps);
         if(!(capabilities&avcCapability)||(capabilities&~(avcCapability|hevcCapability)))continue;
         log.write("Authenticated client accepted; session "+std::to_string(++session));
-        auto current=displays::enumerate();auto found=displays::select(current,v[L"monitor"]);
-        if(!found||!displays::supported(*found)){log.write("Selected monitor unavailable or unsupported; reconnect after restoring it");continue;}
-        auto display=*found;int fps=0;
-        try{fps=displays::rate(display,requested);}catch(const std::exception& e){log.write(e.what());continue;}
-        RECT rect=display.rect;int width=rect.right-rect.left,height=rect.bottom-rect.top;
-        log.write("Capture "+utf8(displays::label(display))+" adapter="+std::to_string(display.adapter)+" output="+std::to_string(display.output)+
-            " origin="+std::to_string(rect.left)+","+std::to_string(rect.top)+" refresh="+std::to_string(display.hz)+
-            " requested="+(requested?std::to_string(requested):"auto")+" effective="+std::to_string(fps));
         std::vector<std::wstring> choices;
         if(encoder!=L"auto" && (encoder.find(L"hevc_")!=0||(capabilities&hevcCapability)))choices.push_back(encoder);
         if(capabilities&hevcCapability && encoder==L"auto")choices.insert(choices.end(),{L"hevc_qsv",L"hevc_nvenc",L"hevc_amf"});
@@ -362,12 +378,57 @@ int wmain(int argc,wchar_t** argv) {
             if(hit!=choices.end())std::rotate(choices.begin(),hit,hit+1);
         }
         std::unique_ptr<Encoder> selected;std::wstring actual;
-        for(auto& choice:choices){if(peerClosed(client.s)){log.write("Client disconnected during encoder startup");break;}log.write("Trying "+utf8(choice));
-            auto candidate=std::make_unique<Encoder>();if(candidate->start(v[L"ffmpegPath"],choice,fps,mbps,fps,display.adapter,display.output,log)&&candidate->ready(client.s)){actual=choice;selected=std::move(candidate);break;}candidate->stop();log.write("Encoder probe failed: "+utf8(choice));}
-        if(!selected){log.write("No usable encoder");continue;}
+        displays::Display display;int fps=0;
+        for(int attempt=0;attempt<recovery::startupAttempts&&!peerClosed(client.s);++attempt){
+            // Check the actual input desktop; never capture a secure desktop.
+            auto began=monotonicMs();
+            auto ds=desktop::inspect();
+            while(!ds.interactive&&monotonicMs()-began<recovery::desktopWaitMs&&!peerClosed(client.s)){
+                Sleep(200);ds=desktop::inspect();
+            }
+            log.write("Capture startup attempt "+std::to_string(attempt+1)+"; "+desktop::describe(ds));
+            if(!ds.interactive||peerClosed(client.s))break;
+            auto current=displays::enumerate();auto found=displays::select(current,v[L"monitor"]);
+            if(!found||!displays::supported(*found)){
+                log.write("Selected monitor unavailable or unsupported");
+            }else{
+                display=*found;
+                try{fps=displays::rate(display,requested);}catch(const std::exception& e){log.write(e.what());break;}
+                log.write("Capture "+utf8(displays::label(display))+" adapter="+std::to_string(display.adapter)+
+                    " output="+std::to_string(display.output)+" effective="+std::to_string(fps));
+                bool captureProblem=false;
+                for(auto& choice:choices){
+                    if(peerClosed(client.s))break;
+                    log.write("Trying "+utf8(choice));
+                    auto candidate=std::make_unique<Encoder>();
+                    if(candidate->start(v[L"ffmpegPath"],choice,fps,mbps,fps,display.adapter,display.output,log)&&candidate->ready(client.s)){
+                        auto check=displays::enumerate();auto unchanged=displays::select(check,display.device);
+                        if(desktop::inspect().interactive&&unchanged&&displays::same(display,*unchanged)){
+                            actual=choice;selected=std::move(candidate);break;
+                        }
+                        log.write("Desktop/display changed during encoder startup");
+                        captureProblem=true;
+                    }
+                    candidate->finish();
+                    auto failure=candidate->captureFailure.load();
+                    if(failure!=recovery::CaptureFailure::none){
+                        log.write(std::string("Capture failed: ")+recovery::description(failure));
+                        captureProblem=true;
+                    }
+                    if(captureProblem)break; // changing codec cannot repair a lost desktop
+                    log.write("Encoder probe failed: "+utf8(choice));
+                }
+                if(selected)break;
+                if(!captureProblem){log.write("No usable encoder or client disconnected");break;}
+            }
+            if(attempt+1<recovery::startupAttempts&&!peerClosed(client.s)){
+                log.write("Recreating capture after transient failure");
+                Sleep(recovery::retryDelayMs);
+            }
+        }
+        if(!selected){log.write("Capture unavailable; closing this client, listener remains ready for reconnect");continue;}
         lastEncoder=actual;auto& enc=*selected;bool hevc=actual.find(L"hevc_")==0;log.write("Selected "+utf8(actual));
-        auto check=displays::enumerate();auto unchanged=displays::select(check,display.device);
-        if(!unchanged||!displays::same(display,*unchanged)){log.write("Display changed during encoder startup");enc.stop();continue;}
+        RECT rect=display.rect;int width=rect.right-rect.left,height=rect.bottom-rect.top;
         auto hdr=packet(hevc?hevcMagic:magic,width,height,fps);
         if(!sendAll(client.s,hdr.data(),hdr.size())){enc.stop();continue;}
         timeout=0;setsockopt(client.s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout));
@@ -382,12 +443,27 @@ int wmain(int argc,wchar_t** argv) {
             while(live){
                 for(int tick=0;tick<10&&live;++tick)Sleep(100);
                 if(!live)break;
+                auto ds=desktop::inspect();
+                if(!ds.interactive){
+                    log.write("Desktop unavailable; stopping session for safe reconnect; "+desktop::describe(ds));
+                    live=false;shutdown(client.s,SD_BOTH);enc.stop();break;
+                }
                 auto active=displays::enumerate();auto same=displays::select(active,display.device);
                 if(!same||!displays::same(display,*same)){
                     log.write("Selected display changed; stopping session for safe reconnect");
                     live=false;shutdown(client.s,SD_BOTH);enc.stop();break;
                 }
                 auto now=monotonicMs();auto elapsed=std::max<int64_t>(1,now-lastTime);
+                auto failure=enc.captureFailure.load();
+                const char* recoveryReason=nullptr;
+                if(failure!=recovery::CaptureFailure::none)recoveryReason=recovery::description(failure);
+                else if(recovery::stall(now-startTime,pipeBytes.age(now)))recoveryReason="encoder pipe stalled";
+                else if(recovery::stall(now-startTime,encoded.age(now)))recoveryReason="access-unit parser stalled";
+                else if(recovery::stall(now-startTime,sent.age(now)))recoveryReason="video send stalled";
+                if(recoveryReason){
+                    log.write(std::string("Recovery watchdog: ")+recoveryReason+"; ending session for fresh reconnect");
+                    live=false;shutdown(client.s,SD_BOTH);enc.stop();break;
+                }
                 auto en=encoded.count.load(),tx=sent.count.load(),b=sentBytes.count.load(),ff=enc.progress.frames.load();
                 auto rate=[&](uint64_t v,uint64_t old){return double(v>=old?v-old:v)*1000.0/double(elapsed);};
                 std::ostringstream msg;msg<<std::fixed<<std::setprecision(1)
@@ -430,7 +506,9 @@ int wmain(int argc,wchar_t** argv) {
                 return ok;
             }))break;
         }
-        live=false;shutdown(client.s,SD_BOTH);enc.stop();input.join();monitor.join();
+        live=false;shutdown(client.s,SD_BOTH);enc.stop();input.join();monitor.join();enc.finish();
+        auto failure=enc.captureFailure.load();
+        if(failure!=recovery::CaptureFailure::none)log.write(std::string("Session capture ended: ")+recovery::description(failure));
         log.write("Disconnected. Input released. Session "+std::to_string(session));
     }
     return 0;

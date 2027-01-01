@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.10 / Windows host 0.1.3 proof of concept
+# Wx Remote Desktop — Android 0.1.10 / Windows host 0.1.4 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -51,7 +51,7 @@ to %LOCALAPPDATA%\WxRemoteDesktop\WxRemoteDesktopHost.json. The random 64-hex-di
 token is retained using Windows DPAPI; copy it from the dialog or console.
 Android stores connection settings in app-private JSON with the token encrypted
 using Android Keystore. No YES prompt: a correct HMAC accepts the client.
-Host 0.1.3 requires no Android upgrade from 0.1.8; wire protocol unchanged.
+Host 0.1.4 requires no Android upgrade from 0.1.8; wire protocol unchanged.
 
 Choose auto to probe real capture/encoding output, preferring compatible hardware
 HEVC, then hardware AVC, then libx264. Explicit h264_qsv retains the proven
@@ -60,6 +60,18 @@ can disable HEVC in Connect and retries AVC if HEVC decoding fails.
 A failed encoder or lost connection terminates the session and releases injected
 held buttons/keys. Host runs in the interactive desktop, not as a service;
 UAC secure desktop, Windows login and elevated apps are outside scope.
+
+Host 0.1.4 keeps the listening socket available after capture failures. It
+checks for the normal interactive desktop, waits briefly for it to return,
+re-enumerates the selected display, and retries a classified capture failure
+once with a fresh FFmpeg process. It never captures or switches to the secure
+desktop. While streaming, the ten-second no-progress watchdog ends the session
+and releases held input; the next connection starts a fresh decoder stream.
+The existing stream protocol has no error/status frame, so a failed startup
+closes the connection and records the reason in the host log. The idle listener
+logs desktop/session transitions and remains ready without running FFmpeg.
+Test lock/unlock, display sleep/wake, and reconnect after extended idle time;
+actual Windows DXGI recovery is a device test, not proven by unit tests.
 
 ## Android client
 
