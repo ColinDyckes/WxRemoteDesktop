@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cstdint>
 #include <string>
+#include <array>
 
 namespace recovery {
 enum class CaptureFailure { none, accessDenied, accessLost, otherCapture };
@@ -27,6 +28,40 @@ inline const char* description(CaptureFailure f) {
 }
 constexpr int startupAttempts=2;
 constexpr int retryDelayMs=1000;
+// Only consecutive, confirmed access denials on the normal interactive
+// desktop warrant recycling the entire worker, not ordinary encoder errors.
+constexpr int restartExitCode=73;
+struct StartupDenials {
+    int count=0;
+    void record(CaptureFailure failure,bool interactive) {
+        count=(failure==CaptureFailure::accessDenied&&interactive)?count+1:0;
+    }
+    bool restart() const {return count>=startupAttempts;}
+};
+// Always quote one argv element according to Windows CRT rules. Backslashes
+// before quotes and the closing delimiter need doubling.
+inline std::wstring quoteArgument(const std::wstring& arg) {
+    std::wstring result=L"\"";size_t slashes=0;
+    for(wchar_t ch:arg){
+        if(ch==L'\\'){++slashes;continue;}
+        result.append(ch==L'\"'?slashes*2+1:slashes,L'\\');
+        slashes=0;result+=ch;
+    }
+    result.append(slashes*2,L'\\');result+=L'\"';return result;
+}
+struct RestartBudget {
+    static constexpr int64_t windowMs=60000;
+    static constexpr unsigned maximum=3;
+    std::array<int64_t,maximum> times{};
+    unsigned count=0;
+    bool allow(int64_t now) {
+        unsigned kept=0;
+        for(unsigned i=0;i<count;++i)if(now-times[i]<windowMs)times[kept++]=times[i];
+        count=kept;
+        if(count==maximum)return false;
+        times[count++]=now;return true;
+    }
+};
 constexpr int desktopWaitMs=3000;
 constexpr int64_t stallMs=10000;
 inline bool stall(int64_t elapsed,int64_t age) {

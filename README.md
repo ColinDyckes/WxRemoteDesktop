@@ -1,4 +1,4 @@
-# Wx Remote Desktop — Android 0.1.10 / Windows host 0.1.5 proof of concept
+# Wx Remote Desktop — Android 0.1.13 / Windows host 0.1.6 proof of concept
 
 Independent C++ remote desktop experiment. Windows host and Android ARM64 client.
 **Experimental, not an accepted release.** Do not expose TCP 48990 to the Internet.
@@ -51,7 +51,7 @@ to %LOCALAPPDATA%\WxRemoteDesktop\WxRemoteDesktopHost.json. The random 64-hex-di
 token is retained using Windows DPAPI; copy it from the dialog or console.
 Android stores connection settings in app-private JSON with the token encrypted
 using Android Keystore. No YES prompt: a correct HMAC accepts the client.
-Host 0.1.5 requires no Android upgrade from 0.1.8; wire protocol unchanged.
+Host 0.1.6 requires no Android upgrade from 0.1.8; wire protocol unchanged.
 
 Choose auto to probe real capture/encoding output, preferring compatible hardware
 HEVC, then hardware AVC, then libx264. Explicit h264_qsv retains the proven
@@ -84,7 +84,28 @@ desktop capture, login, service operation and encrypted transport are
 outside this release. Test with Windows display timeout and with the monitor
 physically off; inspect Power and Capture diagnostic lines.
 
+Host 0.1.6 runs the interactive capture/listener worker under a lightweight
+supervisor. Two consecutive confirmed DXGI access denials on the normal
+desktop recycle the whole worker, retaining saved configuration and pairing.
+The supervisor waits for worker exit before starting another, limits restarts
+to three per minute, and does not restart on ordinary encoder errors,
+unauthenticated attempts, or a locked/secure desktop. Ctrl+C stops the host;
+no service, startup registration, or wire protocol changes. Android 0.1.13 automatically reconnects after a worker restart; older clients
+may require manual reconnect. Physical recovery remains to be tested.
+
 ## Android client
+
+V0.1.13 retries ordinary connect failures as well as lost established
+connections: up to five fresh TCP/HMAC handshakes, with 0.5, 1, 2, 4 and
+8 second delays. TCP connection, pairing challenge and stream header have
+separate 5, 7 and 45 second deadlines (long encoder probing can time out).
+No authentication success is claimed until a valid video header arrives.
+A first-frame deadline is eight seconds. A new socket and generation retire
+old events; invalid protocol data stops rather than retries. The existing
+Disconnect button cancels attempts and pending delays; background pause and
+foreground resume retain their existing lifecycle. Same token, profile,
+decoder and wire protocol; preserve zoom/pan on automatic recovery. A manual
+new target still starts fitted. Actual Android reconnect must be device-tested.
 
 V0.1.2 restores Android system-bar insets using the Wx File Explorer API 35
 theme opt-out, and stops continuous redraws when disconnected. No host, protocol

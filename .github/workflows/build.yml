@@ -38,7 +38,7 @@ jobs:
       - run: ctest --test-dir build-host -C Release --output-on-failure
       - uses: actions/upload-artifact@v4
         with:
-          name: WxRemoteDesktopHost-0.1.5-win64
+          name: WxRemoteDesktopHost-0.1.6-win64
           path: build-host/Release/WxRemoteDesktopHost.exe
           if-no-files-found: error
   android:
@@ -105,7 +105,7 @@ jobs:
               raise SystemExit("Expected Qt Gradle debug APK is missing")
           tools = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
           signer = str(tools / "apksigner")
-          out = "WxRemoteDesktop-0.1.12-arm64-signed.apk"
+          out = "WxRemoteDesktop-0.1.13-arm64-signed.apk"
           env = dict(os.environ, WX_STORE_PASS=config["store_password"],
                      WX_KEY_PASS=config["key_password"])
           with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
@@ -132,11 +132,11 @@ jobs:
           badging = subprocess.check_output([str(tools / "aapt"), "dump", "badging", out], text=True)
           package = badging.splitlines()[0]
           print(package)
-          if not all(v in package for v in ("name='com.colindyckes.wxremotedesktop'", "versionCode='13'", "versionName='0.1.12'")):
+          if not all(v in package for v in ("name='com.colindyckes.wxremotedesktop'", "versionCode='14'", "versionName='0.1.13'")):
               raise SystemExit("APK package/version mismatch")
           PY_SIGN
       - uses: actions/upload-artifact@v4
         with:
-          name: WxRemoteDesktop-0.1.12-arm64-signed
-          path: WxRemoteDesktop-0.1.12-arm64-signed.apk
+          name: WxRemoteDesktop-0.1.13-arm64-signed
+          path: WxRemoteDesktop-0.1.13-arm64-signed.apk
           if-no-files-found: error

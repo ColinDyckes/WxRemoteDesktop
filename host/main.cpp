@@ -1,4 +1,4 @@
-// Wx Remote Desktop 0.1.5 -- interactive Windows host, trusted LAN or VPN only.
+// Wx Remote Desktop 0.1.6 -- interactive Windows host, trusted LAN or VPN only.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
@@ -12,6 +12,7 @@
 #include <thread>
 #include <iostream>
 #include <iomanip>
+#include <iterator>
 #include <sstream>
 #include <set>
 #include <string>
@@ -288,11 +289,69 @@ static INT_PTR CALLBACK settingsDialog(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         }catch(...){MessageBoxW(h,L"Check monitor, local IPv4, port, FFmpeg path, encoder, FPS (auto or 15-120) and rate.",L"Invalid settings",MB_OK|MB_ICONWARNING);}return TRUE;}
     return FALSE;
 }
+// The supervisor never enumerates DXGI or opens the capture listener. A worker
+// exit releases all of its Windows resources before the next worker starts.
+static std::atomic<bool> supervisorStopping{false};
+static BOOL WINAPI supervisorControl(DWORD event){
+    if(event==CTRL_C_EVENT||event==CTRL_BREAK_EVENT){supervisorStopping=true;return TRUE;}
+    return FALSE;
+}
+static int supervise(int argc,wchar_t** argv){
+    wchar_t module[32768]{};
+    auto len=GetModuleFileNameW(nullptr,module,DWORD(std::size(module)));
+    if(!len||len>=std::size(module)||!SetConsoleCtrlHandler(supervisorControl,TRUE))return 1;
+    recovery::RestartBudget budget;
+    bool resume=false;
+    while(!supervisorStopping){
+        Handle job;job.h=CreateJobObjectW(nullptr,nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if(!job.h||!SetInformationJobObject(job.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits))){
+            std::cerr<<"Cannot create host worker job: "<<GetLastError()<<"\n";return 1;
+        }
+        std::wstring command=recovery::quoteArgument(module)+(resume?L" --wx-worker-resume":L" --wx-worker");
+        if(!resume)for(int i=1;i<argc;++i)command+=L" "+recovery::quoteArgument(argv[i]);
+        STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
+        if(!CreateProcessW(module,command.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED,nullptr,nullptr,&si,&pi)){
+            std::cerr<<"Cannot start host worker: "<<GetLastError()<<"\n";return 1;
+        }
+        Handle worker,thread;worker.h=pi.hProcess;thread.h=pi.hThread;
+        if(!AssignProcessToJobObject(job.h,worker.h)||ResumeThread(thread.h)==DWORD(-1)){
+            auto error=GetLastError();TerminateProcess(worker.h,1);WaitForSingleObject(worker.h,INFINITE);
+            std::cerr<<"Cannot supervise host worker: "<<error<<"\n";return 1;
+        }
+        DWORD code=1;
+        for(;;){
+            if(supervisorStopping)return 0; // job closes, killing worker and FFmpeg
+            DWORD wait=WaitForSingleObject(worker.h,100);
+            if(wait==WAIT_OBJECT_0){if(!GetExitCodeProcess(worker.h,&code))return 1;break;}
+            if(wait!=WAIT_TIMEOUT)return 1;
+        }
+        if(code!=recovery::restartExitCode)return int(code);
+        if(!budget.allow(monotonicMs())){
+            std::cerr<<"Host recovery limit reached (3 restarts/minute). Restart manually after checking diagnostics.\n";
+            return recovery::restartExitCode;
+        }
+        std::cout<<"Host worker exited after repeated DXGI access denial; restarting with saved settings.\n"<<std::flush;
+        resume=true;
+        // Avoid a busy restart loop; the client can reconnect to a fresh listener.
+        for(int i=0;i<5&&!supervisorStopping;++i)Sleep(100);
+    }
+    return 0;
+}
 int wmain(int argc,wchar_t** argv) {
+    bool worker=argc>1&&(std::wstring(argv[1])==L"--wx-worker"||std::wstring(argv[1])==L"--wx-worker-resume");
+    bool resumeWorker=worker&&std::wstring(argv[1])==L"--wx-worker-resume",listArgument=false;
+    for(int i=worker?2:1;i<argc;++i){
+        std::wstring arg=argv[i];
+        if(arg==L"--list-monitors")listArgument=true;
+        else if(arg==L"--monitor"&&i+1<argc)++i;
+    }
+    if(!worker&&!listArgument)return supervise(argc,argv);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     auto monitors=displays::enumerate();
     bool listOnly=false;std::wstring monitorOverride;std::vector<std::wstring> positional;
-    for(int i=1;i<argc;++i){
+    for(int i=worker?2:1;i<argc;++i){
         std::wstring arg=argv[i];
         if(arg==L"--list-monitors")listOnly=true;
         else if(arg==L"--monitor"&&i+1<argc)monitorOverride=argv[++i];
@@ -322,7 +381,7 @@ int wmain(int argc,wchar_t** argv) {
             v[L"bindAddress"]=positional[0];v[L"ffmpegPath"]=positional[1];
             if(positional.size()>2)v[L"fps"]=positional[2];if(positional.size()>3)v[L"bitrateMbps"]=positional[3];if(positional.size()>4)v[L"encoder"]=positional[4];
             if(positional.size()>5&&positional[5]!=L"0")throw std::runtime_error("Use --monitor N instead of output index");
-        } else if(monitorOverride.empty()) {
+        } else if(monitorOverride.empty()&&!resumeWorker) {
             DialogData d{&v,&token,&monitors};
             if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_SETTINGS),nullptr,settingsDialog,reinterpret_cast<LPARAM>(&d))!=IDOK)return 0;
         }
@@ -341,7 +400,7 @@ int wmain(int argc,wchar_t** argv) {
     logName<<L"WxRemoteDesktopHost_"<<std::setfill(L'0')<<std::setw(4)<<stamp.wYear<<std::setw(2)<<stamp.wMonth<<std::setw(2)<<stamp.wDay<<L"_"<<std::setw(2)<<stamp.wHour<<std::setw(2)<<stamp.wMinute<<std::setw(2)<<stamp.wSecond<<L"_"<<std::setw(3)<<stamp.wMilliseconds<<L".log";
     auto logDir=dir/L"logs";std::error_code logEc;std::filesystem::create_directories(logDir,logEc);
     HostLog log(logDir/logName.str());std::wcout<<L"Diagnostics: "<<(logDir/logName.str()).wstring()<<std::endl;
-    log.write("Host 0.1.5 started; target fps="+(requested?std::to_string(requested):"auto")+" Mbps="+std::to_string(mbps)+" port="+std::to_string(listenPort));
+    log.write("Host 0.1.6 worker PID="+std::to_string(GetCurrentProcessId())+(resumeWorker?" restarted; target fps=":" started; target fps=")+(requested?std::to_string(requested):"auto")+" Mbps="+std::to_string(mbps)+" port="+std::to_string(listenPort));
 
     auto initial=displays::select(monitors,v[L"monitor"]);
     log.write("Selected "+utf8(displays::label(*initial)));
@@ -350,8 +409,12 @@ int wmain(int argc,wchar_t** argv) {
     sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(uint16_t(listenPort));
     if(InetPtonW(AF_INET,v[L"bindAddress"].c_str(),&addr.sin_addr)!=1||addr.sin_addr.s_addr==INADDR_ANY){std::cerr<<"Explicit local interface IPv4 address required.\n";return 2;}
     BOOL exclusive=TRUE;setsockopt(server.s,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<char*>(&exclusive),sizeof(exclusive));
-    if(bind(server.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))||listen(server.s,SOMAXCONN)){std::cerr<<"Bind/listen error "<<WSAGetLastError()<<"\n";return 1;}
-    std::cout<<"Wx Remote Desktop 0.1.5 | "<<utf8(displays::label(*initial))<<" | effective "<<displays::rate(*initial,requested)<<" fps | port "<<listenPort
+    int bound=bind(server.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr));
+    for(int i=0;resumeWorker&&bound&&WSAGetLastError()==WSAEADDRINUSE&&i<20;++i){
+        Sleep(250);bound=bind(server.s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr));
+    }
+    if(bound||listen(server.s,SOMAXCONN)){std::cerr<<"Bind/listen error "<<WSAGetLastError()<<"\n";return 1;}
+    std::cout<<"Wx Remote Desktop 0.1.6 | "<<utf8(displays::label(*initial))<<" | effective "<<displays::rate(*initial,requested)<<" fps | port "<<listenPort
         <<"\nPersistent pairing token (enter on Android): "<<token<<"\nTrusted LAN or VPN only; stream and input are NOT encrypted by this protocol.\n"<<std::flush;
     uint64_t session=0;
     auto lastDesktop=desktop::inspect();
@@ -393,6 +456,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         std::unique_ptr<Encoder> selected;std::wstring actual;
         displays::Display display;int fps=0;
+        recovery::StartupDenials denials;
         for(int attempt=0;attempt<recovery::startupAttempts&&!peerClosed(client.s);++attempt){
             // Check the actual input desktop; never capture a secure desktop.
             auto began=monotonicMs();
@@ -404,6 +468,7 @@ int wmain(int argc,wchar_t** argv) {
             if(!ds.interactive||peerClosed(client.s))break;
             auto current=displays::enumerate();auto found=displays::select(current,v[L"monitor"]);
             if(!found||!displays::supported(*found)){
+                denials.record(recovery::CaptureFailure::none,false);
                 log.write("Selected monitor unavailable or unsupported");
             }else{
                 display=*found;
@@ -415,7 +480,8 @@ int wmain(int argc,wchar_t** argv) {
                     if(peerClosed(client.s))break;
                     log.write("Trying "+utf8(choice));
                     auto candidate=std::make_unique<Encoder>();
-                    if(candidate->start(v[L"ffmpegPath"],choice,fps,mbps,fps,display.adapter,display.output,log)&&candidate->ready(client.s)){
+                    bool launched=candidate->start(v[L"ffmpegPath"],choice,fps,mbps,fps,display.adapter,display.output,log);
+                    if(launched&&candidate->ready(client.s)){
                         auto check=displays::enumerate();auto unchanged=displays::select(check,display.device);
                         if(desktop::inspect().interactive&&unchanged&&displays::same(display,*unchanged)){
                             actual=choice;selected=std::move(candidate);break;
@@ -425,6 +491,7 @@ int wmain(int argc,wchar_t** argv) {
                     }
                     candidate->finish();
                     auto failure=candidate->captureFailure.load();
+                    denials.record(launched?failure:recovery::CaptureFailure::none,desktop::inspect().interactive);
                     if(failure!=recovery::CaptureFailure::none){
                         log.write(std::string("Capture failed: ")+recovery::description(failure));
                         captureProblem=true;
@@ -441,7 +508,15 @@ int wmain(int argc,wchar_t** argv) {
                 for(int waited=0;waited<recovery::retryDelayMs&&!peerClosed(client.s);waited+=100)Sleep(100);
             }
         }
-        if(!selected){log.write("Capture unavailable; closing this client, listener remains ready for reconnect");continue;}
+        if(!selected){
+            if(denials.restart()&&desktop::inspect().interactive){
+                log.write("Persistent interactive DXGI access denial; recycling host worker");
+                linger abortive{1,0};
+                setsockopt(client.s,SOL_SOCKET,SO_LINGER,reinterpret_cast<char*>(&abortive),sizeof(abortive));
+                return recovery::restartExitCode; // unwind power, client, listener, log before supervisor restarts
+            }
+            log.write("Capture unavailable; closing this client, listener remains ready for reconnect");continue;
+        }
         lastEncoder=actual;auto& enc=*selected;bool hevc=actual.find(L"hevc_")==0;log.write("Selected "+utf8(actual));
         RECT rect=display.rect;int width=rect.right-rect.left,height=rect.bottom-rect.top;
         auto hdr=packet(hevc?hevcMagic:magic,width,height,fps);

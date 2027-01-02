@@ -500,7 +500,9 @@ class RemoteWindow : public WxWidgets::AppWindow {
     QByteArray savedToken_;
     int port_=int(port);
     bool nativeEngine_=true,allowHevc_=true,hevc_=false,background_=false,resume_=false,recovering_=false;
-    int recoveryAttempts_=0; QTimer recoveryTimer_; RecoveryBudget overloadBudget_;
+    ReconnectSequence retries_; QTimer recoveryTimer_; RecoveryBudget overloadBudget_;
+    bool resetViewOnHeader_=true;
+    int64_t headerStart_=0;
     QString target_;
     QJsonObject profiles_;
     bool profilePending_=false,profilesReadable_=true,profileSaveFailed_=false;
@@ -544,13 +546,14 @@ class RemoteWindow : public WxWidgets::AppWindow {
     bool current(uint64_t id) const {return phase_!=Idle&&id==generation_;}
     void setupNetwork(){
         StreamReceiver::Hooks hooks;
-        hooks.status=[this](uint64_t id,QString text){QMetaObject::invokeMethod(this,[this,id,text]{if(current(id))status(text);},Qt::QueuedConnection);};
+        hooks.status=[this](uint64_t id,QString text){QMetaObject::invokeMethod(this,[this,id,text]{if(current(id)){writeLog(text);status(recovering_?QString("Reconnect %1/%2 — %3").arg(retries_.attempts).arg(ReconnectSequence::maximum).arg(text):text);}},Qt::QueuedConnection);};
         hooks.header=[this](uint64_t id,int w,int h,int f,bool hevc){QMetaObject::invokeMethod(this,[this,id,w,h,f,hevc]{acceptHeader(id,w,h,f,hevc);},Qt::QueuedConnection);};
         hooks.failed=[this](uint64_t id,StreamReceiver::Failure kind,QString why){QMetaObject::invokeMethod(this,[this,id,kind,why]{
             if(!current(id))return;
             if(kind==StreamReceiver::Failure::Pressure)recoverOverload(why);
             else if(kind==StreamReceiver::Failure::Decoder)decoderFailure(why);
-            else connectionFailure(why);
+            else if(kind==StreamReceiver::Failure::Transport)transportFailure(why);
+            else stopConnection(why);
         },Qt::QueuedConnection);};
         auto* decoder=&view_->decoder;
         hooks.queueDepth=[decoder]{return decoder->queueDepth().first;};
@@ -566,20 +569,20 @@ class RemoteWindow : public WxWidgets::AppWindow {
         if(phase_!=Idle||background_||savedToken_.size()!=64)return;
         view_->prepareOutput(nativeEngine_);resetDiagnosticCounters();
         writeLog(recovering_?"Recovery connection requested":"Connection requested");
-        phase_=Nonce;connect_->setEnabled(false);disconnect_->setEnabled(true);status("Connecting…");
+        phase_=Nonce;connect_->setEnabled(false);disconnect_->setEnabled(true);status(recovering_?QString("Reconnect %1/%2 — connecting…").arg(retries_.attempts).arg(ReconnectSequence::maximum):QString("Connecting…"));
         auto id=++generation_;auto host=host_;auto port=uint16_t(port_);auto token=savedToken_;auto hevc=allowHevc_;
         onNetwork([n=network_,id,host,port,token,hevc]{n->start(id,host,port,token,hevc);});
     }
     void acceptHeader(uint64_t id,int w,int h,int f,bool hevc){
         if(!current(id))return;
-        phase_=Header;
+        if(phase_!=Header){phase_=Header;headerStart_=monotonicMs();}
         if(!view_->outputReady()){
-            if(monotonicMs()-sessionStart_>12000){connectionFailure("Native output surface not available");return;}
+            if(monotonicMs()-headerStart_>12000){connectionFailure("Native output surface not available");return;}
             QTimer::singleShot(15,this,[this,id,w,h,f,hevc]{acceptHeader(id,w,h,f,hevc);});return;
         }
         hevc_=hevc;
-        if(!view_->begin(w,h,f,hevc,!recovering_,id)){connectionFailure("GPU surface not ready");return;}
-        w_=w;h_=h;fps_=f;lastFrames_=0;decodeStart_=monotonicMs();
+        if(!view_->begin(w,h,f,hevc,resetViewOnHeader_,id)){connectionFailure("GPU surface not ready");return;}
+        resetViewOnHeader_=false;w_=w;h_=h;fps_=f;lastFrames_=0;decodeStart_=monotonicMs();
         writeLog(QString("Stream header: %1x%2 %3 fps %4").arg(w).arg(h).arg(f).arg(hevc?"HEVC":"AVC"));
         phase_=Frames;view_->setFocus();status("Waiting for first video frame...");
         if(profilePending_){profilePending_=false;persistTarget();if(profileSaveFailed_)status("Connected; could not save target settings");}
@@ -630,7 +633,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
     void openLog(){
         auto dir=QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));dir.mkpath("logs");dir.cd("logs");
         logPath_=dir.filePath("WxRemoteDesktop_"+QDateTime::currentDateTimeUtc().toString("yyyyMMdd_HHmmss_zzz")+".log");
-        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.12 started");
+        log_.setFileName(logPath_);if(log_.open(QIODevice::WriteOnly|QIODevice::Append))writeLog("Client 0.1.13 started");
     }
     void diagnosticAction(bool exportFiles){
         log_.flush();sampleDiagnostics();
@@ -665,7 +668,7 @@ class RemoteWindow : public WxWidgets::AppWindow {
         auto rate=[&](uint64_t n,uint64_t old){return double(n>=old?n-old:n)*1000.0/double(std::max<int64_t>(1,now-previousSample_));};
         auto state=phase_==Idle?"idle":phase_==Nonce?"pairing":phase_==Header?"waiting for header":background_?"background":
             clientStall(now-decodeStart_,networkStats_.bytes.age(now),networkStats_.frames.age(now),d.submitted.age(now),d.output.age(now),view_->textureUpdates.age(now),view_->presented.age(now));
-        lastSummary_=QString("Wx Remote Desktop 0.1.12 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
+        lastSummary_=QString("Wx Remote Desktop 0.1.13 | %1 | %2 × %3 | host target %4 fps | %5\nDecoder: %6\nRX %7 fps / %8 Mbps | submit %9 | decode %10 | texture %11 | present %12 fps\nAge: bytes %13 | frame %14 | submit %15 | decode %16 | texture %17 | present %18\nQueue %19 AU / %20 KiB | unparsed RX %21 bytes | rejects %22 | input waits %23\nTotals RX %24 / decode %25 / present %26 | inputs %27 | background drops %28 | unchanged texture %29 | paint calls %30 | zoom %31x")
             .arg(state).arg(w_).arg(h_).arg(fps_).arg(hevc_?"HEVC":"AVC").arg(d.codecName())
             .arg(rate(rx,prevRx_),0,'f',1).arg(rate(bytes,prevBytes_)*8/1000000.0,0,'f',2)
             .arg(rate(submitted,prevSubmitted_),0,'f',1).arg(rate(decoded,prevDecoded_),0,'f',1)
@@ -712,24 +715,36 @@ class RemoteWindow : public WxWidgets::AppWindow {
         writeLog("Stopping video decoder and abandoning surface");view_->end();writeLog("Video decoder stopped");
         connect_->setEnabled(true);disconnect_->setEnabled(false);status(why);
     }
+    void stopConnection(QString why){
+        recovering_=resume_=false;recoveryTimer_.stop();retries_.reset();
+        if(phase_!=Idle){view_->release();finish(why);}
+        else{connect_->setEnabled(true);disconnect_->setEnabled(false);status(why);writeLog(why);}
+    }
     void scheduleRecovery(QString why){
         if(phase_!=Idle){view_->release();finish(why);}
         if(background_){resume_=true;return;}
-        if(!recovering_||recoveryAttempts_>=3){recovering_=false;resume_=false;disconnect_->setEnabled(false);status(why);return;}
-        status("Recovering video connection…");disconnect_->setEnabled(true);recoveryTimer_.start(500);
+        if(!recovering_||retries_.exhausted()){
+            stopConnection(QString("Connection failed after %1 retries: %2").arg(retries_.attempts).arg(why));return;
+        }
+        auto delay=retries_.delayMs();
+        auto message=QString("Retry %1/%2 in %3 s — %4").arg(retries_.attempts+1).arg(ReconnectSequence::maximum).arg(delay/1000.0,0,'g',2).arg(why);
+        status(message);writeLog(message);connect_->setEnabled(false);disconnect_->setEnabled(true);recoveryTimer_.start(delay);
     }
-    void connectionFailure(QString why){if(recovering_)scheduleRecovery(why);else finish(why);}
+    void transportFailure(QString why){
+        if(!recovering_){recovering_=true;retries_.reset();}
+        scheduleRecovery(why);
+    }
+    void connectionFailure(QString why){if(recovering_)scheduleRecovery(why);else stopConnection(why);}
     void decoderFailure(QString why){
         writeLog("Decoder failure: "+why+" "+view_->decoder.errorText());
-        if(hevc_&&allowHevc_){allowHevc_=false;if(!profilePending_)persistTarget();finish("H.265 failed; retrying H.264");
-            if(recovering_)scheduleRecovery("H.265 failed");else QTimer::singleShot(500,this,[this]{startConnection();});}
+        if(hevc_&&allowHevc_){allowHevc_=false;if(!profilePending_)persistTarget();
+            transportFailure("H.265 failed; retrying H.264");}
         else connectionFailure(why);
     }
     void recoverOverload(QString why){
         writeLog("Video pressure: "+why);
-        if(!overloadBudget_.allow(monotonicMs())){recovering_=false;finish("Video recovery limit reached");return;}
-        if(!recovering_){recovering_=true;recoveryAttempts_=0;}
-        scheduleRecovery(why);
+        if(!overloadBudget_.allow(monotonicMs())){stopConnection("Video recovery limit reached");return;}
+        transportFailure(why);
     }
     void connectDialog(){
         auto* form=new WxWidgets::Form(*layers,"Connect to Windows","Connect");
@@ -760,12 +775,12 @@ class RemoteWindow : public WxWidgets::AppWindow {
             if(!ok)return;
             target_=target->text().trimmed();host_=host->text().trimmed();port_=portField->value();allowHevc_=hevcField->isChecked();nativeEngine_=engineField->isChecked();
             savedToken_=token->text().trimmed().toLower().toLatin1();token->clear();
-            profilePending_=true;
+            profilePending_=true;resetViewOnHeader_=true;retries_.reset();
             startConnection();
         });
     }
 public:
-    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.12",10000,Body::OwnScrollBars){
+    RemoteWindow():AppWindow("Wx Remote Desktop 0.1.13",10000,Body::OwnScrollBars){
         content->setContentsMargins(0,0,0,0);content->setSpacing(0);
         view_=new VideoView;content->addWidget(view_,1);status_=new QLabel("Start the Windows host, then Connect.");
         status_->setMargin(5);content->addWidget(status_);
@@ -792,21 +807,21 @@ public:
         connect(resync,&QPushButton::clicked,this,[this]{
             if(phase_!=Frames||background_||recovering_)return;
             writeLog("Manual video resync requested");
-            recovering_=true;recoveryAttempts_=0;scheduleRecovery("Manual video resync");
+            recovering_=true;retries_.reset();scheduleRecovery("Manual video resync");
         });
         setupNetwork();startWatchdog();
-        connect(connect_,&QPushButton::clicked,this,[this]{recovering_=resume_=false;recoveryTimer_.stop();overloadBudget_=RecoveryBudget{};connectDialog();});
-        connect(disconnect_,&QPushButton::clicked,this,[this]{resume_=recovering_=false;recoveryTimer_.stop();view_->release();finish("Disconnected");});
+        connect(connect_,&QPushButton::clicked,this,[this]{recovering_=resume_=false;recoveryTimer_.stop();retries_.reset();overloadBudget_=RecoveryBudget{};connectDialog();});
+        connect(disconnect_,&QPushButton::clicked,this,[this]{stopConnection("Disconnected");});
         connect(keyboard,&QPushButton::clicked,view_,&VideoView::showKeyboard);
         connect(mode,&QPushButton::toggled,view_,&VideoView::panMode);
         connect(minus,&QPushButton::clicked,this,[this]{view_->zoomStep(false);});
         connect(plus,&QPushButton::clicked,this,[this]{view_->zoomStep(true);});
         connect(fit,&QPushButton::clicked,this,[this]{view_->resetView();});
-        view_->surfaceError=[this](QString s){writeLog("Surface: "+s);auto session=sessionStart_;QTimer::singleShot(0,this,[this,s,session]{if(phase_!=Idle&&session==sessionStart_){if(background_||QGuiApplication::applicationState()!=Qt::ApplicationActive){resume_=true;finish("Graphics paused");}else if(s.startsWith("Graphics context changed")){if(!recovering_){recovering_=true;recoveryAttempts_=0;}scheduleRecovery(s);}else connectionFailure(s);}});};
+        view_->surfaceError=[this](QString s){writeLog("Surface: "+s);auto session=sessionStart_;QTimer::singleShot(0,this,[this,s,session]{if(phase_!=Idle&&session==sessionStart_){if(background_||QGuiApplication::applicationState()!=Qt::ApplicationActive){resume_=true;finish("Graphics paused");}else if(s.startsWith("Graphics context changed")){if(!recovering_){recovering_=true;retries_.reset();}scheduleRecovery(s);}else connectionFailure(s);}});};
         view_->send=[this](const Packet& p){
             if(phase_!=Frames)return;
             if(pendingInputs_.load()>=256){
-                QTimer::singleShot(0,this,[this,id=generation_]{if(current(id))finish("Input worker backlog");});return;
+                QTimer::singleShot(0,this,[this,id=generation_]{if(current(id))transportFailure("Input worker backlog");});return;
             }
             ++pendingInputs_;auto id=generation_;
             onNetwork([this,n=network_,id,p]{n->input(id,p);--pendingInputs_;});
@@ -814,7 +829,7 @@ public:
         recoveryTimer_.setSingleShot(true);
         connect(&recoveryTimer_,&QTimer::timeout,this,[this]{
             if(!recovering_||background_||phase_!=Idle)return;
-            ++recoveryAttempts_;startConnection();
+            if(retries_.begin())startConnection();
         });
         connect(qApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState s){
             writeLog(QString("Application state %1").arg(int(s)));
@@ -824,24 +839,24 @@ public:
                 if(phase_!=Idle){view_->release();finish("Video paused — will reconnect");}
             }else if(s==Qt::ApplicationActive){
                 background_=false;
-                if(resume_){resume_=false;recovering_=true;recoveryAttempts_=0;status("Resuming connection…");disconnect_->setEnabled(true);recoveryTimer_.start(350);}
+                if(resume_){resume_=false;recovering_=true;retries_.reset();status("Resuming connection…");connect_->setEnabled(false);disconnect_->setEnabled(true);recoveryTimer_.start(350);}
                 else restoreUiAfterFocus("Application active");
             }else view_->release();
         });
         connect(&timer_,&QTimer::timeout,this,[this]{
             sampleDiagnostics();
             if(background_)return;
-            if(recovering_&&phase_!=Idle){
-                auto now=monotonicMs();
-                if(phase_==Frames&&view_->presented.count.load()>0){recovering_=false;writeLog("Recovery: first frame presented");}
-                else if((phase_==Frames&&now-decodeStart_>5000)||(phase_!=Frames&&now-sessionStart_>12000)){
-                    scheduleRecovery("Background recovery timed out before presentation");return;
-                }
-            }
             if(phase_!=Frames)return;
+            if(recovering_&&view_->presented.count.load()>0){
+                recovering_=false;retries_.reset();writeLog("Recovery: first frame presented");
+            }
+            if(!view_->presented.count.load()&&monotonicMs()-decodeStart_>8000){
+                transportFailure("Timed out waiting for first video frame");return;
+            }
             auto rendererError=view_->renderError();
             if(!rendererError.isEmpty()){writeLog("Native renderer error: "+rendererError);connectionFailure(rendererError);return;}
             auto error=view_->decoder.errorText();if(!error.isEmpty()){decoderFailure(error);return;}
+            if(!view_->presented.count.load())return;
             uint64_t count=view_->decoder.rendered.load();
             status(QString("%1 × %2 | host %3 fps | decoded %4 fps | %5").arg(w_).arg(h_).arg(fps_).arg(count-lastFrames_).arg(hevc_?"H.265":"H.264")+(profileSaveFailed_?" | Target settings not saved":""));
             lastFrames_=count;

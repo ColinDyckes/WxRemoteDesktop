@@ -46,6 +46,15 @@ struct ReceivePacing {
     }
     void reset(){blockedSince=-1;}
 };
+// Retry count is advanced when each fresh connection actually starts.
+struct ReconnectSequence {
+    static constexpr unsigned maximum=5;
+    unsigned attempts=0;
+    void reset(){attempts=0;}
+    bool exhausted() const {return attempts>=maximum;}
+    int delayMs() const {return exhausted()?0:500*(1<<attempts);}
+    bool begin(){if(exhausted())return false;++attempts;return true;}
+};
 struct RecoveryBudget {
     int64_t windowStart=-1;
     unsigned count=0;

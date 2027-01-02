@@ -12,7 +12,8 @@
 // Callbacks may marshal control events to the GUI, never compressed frames.
 class StreamReceiver final : public QObject {
 public:
-    enum class Failure { Transport, Decoder, Pressure };
+    enum class Failure { Transport, Protocol, Decoder, Pressure };
+    struct Timing {int connectMs,challengeMs,headerMs;};
     struct Hooks {
         std::function<void(uint64_t,QString)> status;
         std::function<void(uint64_t,int,int,int,bool)> header;
@@ -32,7 +33,8 @@ private:
     Phase phase_=Idle;
     uint64_t epoch_=0;
     QTcpSocket* socket_=nullptr;
-    QTimer *pump_=nullptr,*beat_=nullptr;
+    QTimer *pump_=nullptr,*beat_=nullptr,*deadline_=nullptr;
+    Timing timing_;
     QByteArray incoming_,token_;
     qsizetype offset_=0;
     bool allowHevc_=false;
@@ -50,15 +52,24 @@ private:
         auto id=epoch_;end(id);hooks_.failed(id,kind,std::move(why));
     }
     void ensure(){
-        if(socket_)return;
-        socket_=new QTcpSocket(this);socket_->setReadBufferSize(capacity);
+        if(pump_)return;
         pump_=new QTimer(this);pump_->setSingleShot(true);
         beat_=new QTimer(this);beat_->setInterval(250);
         connect(beat_,&QTimer::timeout,this,[this]{metrics_.workerBeat.mark();});beat_->start();
         connect(pump_,&QTimer::timeout,this,[this]{consume();});
+        deadline_=new QTimer(this);deadline_->setSingleShot(true);deadline_->setTimerType(Qt::PreciseTimer);
+        connect(deadline_,&QTimer::timeout,this,[this]{
+            if(phase_==Nonce)fail(Failure::Transport,socket_->state()==QAbstractSocket::ConnectedState?
+                "Timed out waiting for pairing challenge":"TCP connection timed out");
+            else if(phase_==Header)fail(Failure::Transport,"Timed out waiting for authenticated video header");
+        });
+    }
+    void newSocket(){
+        socket_=new QTcpSocket(this);socket_->setReadBufferSize(capacity);
         connect(socket_,&QTcpSocket::connected,this,[this]{
             if(phase_==Idle)return;
             socket_->setSocketOption(QAbstractSocket::LowDelayOption,1);
+            deadline_->start(timing_.challengeMs);
             hooks_.status(epoch_,"Receiving pairing challenge…");
         });
         // Coalesce readyRead notifications into one bounded, scheduled pump.
@@ -86,18 +97,18 @@ private:
                 if(allowHevc_&&hooks_.hevcAvailable())caps|=hevcCapability;
                 uint8_t cap[4];put(cap,caps);
                 if(socket_->write(reinterpret_cast<const char*>(cap),4)!=4){fail(Failure::Transport,"Capability write failed");return;}
-                phase_=Header;hooks_.status(epoch_,"Paired; selecting host encoder…");
+                phase_=Header;deadline_->start(timing_.headerMs);hooks_.status(epoch_,"Pairing response sent; waiting for host video…");
             }else if(phase_==Header){
                 if(available()<16)break;
                 auto p=data();auto m=get(p),w=get(p+4),h=get(p+8),f=get(p+12);
-                if((m!=magic&&m!=hevcMagic)||w<2||w>4096||h<2||h>2160||w%2||h%2||f<15||f>120){fail(Failure::Transport,"Invalid stream header");return;}
-                take(16);
+                if((m!=magic&&m!=hevcMagic)||w<2||w>4096||h<2||h>2160||w%2||h%2||f<15||f>120){fail(Failure::Protocol,"Invalid stream header");return;}
+                take(16);deadline_->stop();
                 phase_=AwaitSurface;hooks_.header(epoch_,int(w),int(h),int(f),m==hevcMagic);
                 return;
             }else if(phase_==Frames){
                 if(available()<4)break;
                 auto len=get(data());
-                if(!len||len>maxFrame){fail(Failure::Transport,"Invalid video frame");return;}
+                if(!len||len>maxFrame){fail(Failure::Protocol,"Invalid video frame");return;}
                 if(available()<qsizetype(4+len))break;
                 auto decision=pacing_.inspect(hooks_.queueDepth(),monotonicMs());
                 if(decision==ReceivePacing::Restart){fail(Failure::Pressure,"Decoder queue did not drain within 300 ms");return;}
@@ -115,11 +126,11 @@ private:
         if(socket_->bytesAvailable())schedule();
     }
 public:
-    StreamReceiver(Metrics& metrics,Hooks hooks):hooks_(std::move(hooks)),metrics_(metrics){}
+    StreamReceiver(Metrics& metrics,Hooks hooks,Timing timing={5000,7000,45000}):timing_(timing),hooks_(std::move(hooks)),metrics_(metrics){}
     void start(uint64_t id,QString host,uint16_t port,QByteArray token,bool hevc){
         ensure();end(epoch_);epoch_=id;metrics_.epoch=id;metrics_.bytes.reset();metrics_.frames.reset();metrics_.inputs.reset();metrics_.buffered=0;
         phase_=Nonce;token_=std::move(token);allowHevc_=hevc;pacing_.reset();
-        socket_->connectToHost(host,port);
+        newSocket();deadline_->start(timing_.connectMs);socket_->connectToHost(host,port);
     }
     void beginFrames(uint64_t id){
         if(id!=epoch_||phase_!=AwaitSurface)return;
@@ -129,7 +140,13 @@ public:
         if(id!=epoch_)return;
         phase_=Idle;metrics_.epoch=0;
         if(pump_)pump_->stop();
-        if(socket_)socket_->abort();
+        if(deadline_)deadline_->stop();
+        if(socket_){
+            // A new socket for each epoch prevents delayed errors from an old
+            // connection being mistaken for a failure of its replacement.
+            QObject::disconnect(socket_,nullptr,this,nullptr);
+            socket_->abort();socket_->deleteLater();socket_=nullptr;
+        }
         incoming_.clear();offset_=0;token_.fill(0);token_.clear();metrics_.buffered=0;pacing_.reset();
     }
     void input(uint64_t id,const wxrd::Packet& p){

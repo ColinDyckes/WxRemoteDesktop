@@ -94,6 +94,10 @@ int main() {
     assert(pacing.inspect(8,310)==ReceivePacing::Restart);
     assert(pacing.inspect(7,311)==ReceivePacing::Feed);
     assert(pacing.inspect(8,312)==ReceivePacing::Defer);
+    ReconnectSequence reconnect;
+    for(int delay:{500,1000,2000,4000,8000}){assert(reconnect.delayMs()==delay);assert(reconnect.begin());}
+    assert(reconnect.exhausted()&&!reconnect.begin()&&reconnect.delayMs()==0);
+    reconnect.reset();assert(reconnect.attempts==0&&reconnect.delayMs()==500);
     RecoveryBudget budget;assert(budget.allow(0)&&budget.allow(1)&&budget.allow(2));
     assert(!budget.allow(59999)&&budget.allow(60000));
     uint64_t vnum=0;assert(progressNumber("dup_frames= 42","dup_frames",vnum)&&vnum==42);
